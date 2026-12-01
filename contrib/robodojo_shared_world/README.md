@@ -15,4 +15,4 @@ git -C /path/to/RoboDojo apply /path/to/RLinf/contrib/robodojo_shared_world/runt
 
 **`shared_world_camera_mode: per_camera` 当前已由 public VectorEnv 拒绝。** 固定 pool 与 per-camera 同时启用时，warm reset 后的物体位置会在后续物理 tick 被写回；跨 lane 注入测试因注入位置被覆盖而无法判定过滤是否有效。cold reset 可通过，普通 public API smoke 无法发现此问题。isolated/shared 的 RGB 对照也尚未达到门槛。默认 `tiled` 模式不触发上述已观测的 per-camera 回归。
 
-Candidate camera readiness 超时后至多重建一次，并只在正常回收后继续；random reset 在成功应用前不会提交 lane RNG。此最终版本已通过 CPU 回归，最终 GPU 复测因 Job 终止中断；此前版本的重建与真实 GPU 控制对照通过。
+Candidate camera readiness 超时后至多重建一次，并只在正常回收后继续；random reset 在成功应用前不会提交 lane RNG。此最终版本通过 CPU 回归和 GPU0 上的一次重建、random 两次耗尽及 cleanup 故障测试；真实八卡训练仍待验证。
