@@ -2,7 +2,7 @@
 
 RLinf 分支基于 PR #1930 的 head `7e9e09da76c40f69cf8d121bf4f820b0a07a1f24`。`runtime.patch` 针对独立 RoboDojo runtime 基线 `6d76a0c4a49a7a47bf5ee3924de2ccd7ecb8a8b7`，对应开发快照 `e3e0d815acc914cb52774fb5b72972741f73a842`；它用于在 RLinf fork 审阅和复现 runtime 变更，不要应用到 RLinf checkout。
 
-该开发快照已实现 opt-in shared World、同步多 lane step 和使用独立 candidate 准备初态的 selective reset。当前只针对 Put Bottles Into Dustbin、ARX-X5、CPU PhysX 路径进行探索。4 lane 和双 stage 环境侧 smoke 已运行；reset 修复后，4 lane public API 的 cold reset、partial reset 和 terminal latch 已再次通过；isolated/shared 相机像素对照未通过，真实抓持、成功轨迹及包含模型的 8 卡端到端 PPO 尚未验证。提前终止 action chunk 的 PPO mask 也在修复中。**不要将该快照用于正式训练。** RLinf 的默认路径保持原有行为。
+该开发快照已实现 opt-in shared World、同步多 lane step 和使用独立 candidate 准备初态的 selective reset。当前只针对 Put Bottles Into Dustbin、ARX-X5、CPU PhysX 路径进行探索。4 lane 和双 stage 环境侧 smoke 已运行；reset 修复后，4 lane public API 的 cold reset、partial reset 和 terminal latch 已再次通过；isolated/shared 相机像素对照未通过，真实抓持、成功轨迹及包含模型的 8 卡端到端 PPO 尚未验证。提前终止 action chunk 的 PPO mask 已通过 CPU 回归，真实 DM05 和分布式训练仍待验证。**不要将该快照用于正式训练。** RLinf 的默认路径保持原有行为。
 
 在 RoboDojo runtime 基线上检查与应用 patch：
 
