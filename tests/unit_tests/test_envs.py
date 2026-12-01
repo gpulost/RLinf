@@ -1320,6 +1320,12 @@ def test_robodojo_shared_world_stage_and_auto_reset_routing(
     )
     worker._init_env()
 
+    initial = [obs["session_ids"] for obs in worker.last_obs_list]
+    assert len(set(initial[0] + initial[1])) == 8
+    assert all(
+        obs["current_action_steps"].tolist() == [0] * 4 for obs in worker.last_obs_list
+    )
+
     assert len(bridges) == len({opts["name"] for opts in actor_options}) == 2
     assert [env.seed_offset for env in worker.env_list] == [14, 15]
     assert all(env.total_num_processes == 16 for env in worker.env_list)
@@ -1345,8 +1351,47 @@ def test_robodojo_shared_world_stage_and_auto_reset_routing(
     assert output.transition.terminations[:, -1].tolist() == [False, True, False, False]
     assert output.transition.truncations[:, -1].tolist() == [False, False, False, True]
     assert output.env_infos["_final_observation"].tolist() == [False, True, False, True]
-    assert metrics["return"].tolist() == [0.5, 1.0]
+    assert output.final_obs["session_ids"] == initial[1]
+    assert output.final_obs["current_action_steps"].tolist() == [3, 1, 3, 2]
+    ids = output.obs["session_ids"]
+    assert [ids[i] == initial[1][i] for i in range(4)] == [True, False, True, False]
+    assert output.obs["current_action_steps"].tolist() == [3, 0, 3, 0]
+    prepared = worker._train_policy_obs_spec.apply(
+        output.prepare_observations(output.obs)
+    )
+    assert prepared["session_ids"] == ids
+    assert prepared["current_action_steps"].tolist() == [3, 0, 3, 0]
+    policy_input = worker._build_policy_input(output)
+    shards = policy_input.split([1, 3])
+    merged = type(policy_input).merge(shards)
+    assert merged.obs["session_ids"] == ids
+    assert merged.obs["current_action_steps"].tolist() == [3, 0, 3, 0]
+    assert output.prepare_observations(output.final_obs)["session_ids"] == initial[1]
     assert worker.env_list[1].elapsed_steps.tolist() == [3, 0, 3, 0]
+    reset_obs, _ = worker.env_list[1].reset(env_idx=[0, 2])
+    assert [reset_obs["session_ids"][i] == ids[i] for i in range(4)] == [
+        False,
+        True,
+        False,
+        True,
+    ]
+    assert reset_obs["current_action_steps"].tolist() == [0, 0, 0, 0]
+    assert (
+        len(
+            set(
+                initial[0]
+                + initial[1]
+                + [
+                    ids[1],
+                    ids[3],
+                    reset_obs["session_ids"][0],
+                    reset_obs["session_ids"][2],
+                ]
+            )
+        )
+        == 12
+    )
+    assert metrics["return"].tolist() == [0.5, 1.0]
     executed_mask = output.transition.executed_mask
     assert executed_mask is not None
     assert executed_mask.tolist() == [
@@ -1359,6 +1404,14 @@ def test_robodojo_shared_world_stage_and_auto_reset_routing(
         torch.testing.assert_close(payload["valid_action_mask"], executed_mask)
     else:
         assert payload["valid_action_mask"] is None
+
+    other_rank = worker._setup_env_and_wrappers(
+        EnvLayout(cfg.env.train, 8, "env.train").assign(6),
+        num_envs_per_stage=4,
+        insert_delay=True,
+    )
+    other_ids = [sid for env in other_rank for sid in env.reset()[0]["session_ids"]]
+    assert len(set(initial[0] + initial[1] + other_ids)) == 16
 
 
 def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
