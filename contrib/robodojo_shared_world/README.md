@@ -13,4 +13,4 @@ git -C /path/to/RoboDojo apply /path/to/RLinf/contrib/robodojo_shared_world/runt
 
 使用 RoboDojo 环境中的 Python 运行 `python -m pytest -q`。环境侧验证不能代替相机、接触、success 和完整 PPO 验证。
 
-可选配置 `shared_world_camera_mode: per_camera` 使用独立 render product 和 reset 后帧同步；4 lane public API 的 cold/warm reset、step、terminal latch 和 close 已通过 smoke。isolated/shared 的 RGB 对照仍未达到门槛；此验证不代表训练或数值等价。默认 `tiled` 模式保持原状。
+**已知严重问题：请勿启用 `shared_world_camera_mode: per_camera`。** 固定 pool 与 per-camera 同时启用时，warm reset 后首次激活的瓶体跨 lane 碰撞过滤失效；cold reset 可通过，普通 public API smoke 无法发现此问题。isolated/shared 的 RGB 对照也尚未达到门槛。默认 `tiled` 模式不触发上述已观测的 per-camera 回归。
