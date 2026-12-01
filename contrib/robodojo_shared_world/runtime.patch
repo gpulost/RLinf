@@ -92,13 +92,15 @@ index 2d2f2e5..f05546d 100644
  `assets_root()` defaults to the code root, or `ROBODOJO_ASSETS_ROOT` when
  set, and always names the directory **containing** `Assets/`.
 diff --git a/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py b/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
-index 39fbec1..d0ec4ce 100644
+index 39fbec1..d2e6786 100644
 --- a/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
 +++ b/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
-@@ -14,6 +14,29 @@ import omni.replicator.core as rep
+@@ -14,6 +14,31 @@ import omni.replicator.core as rep
  import torch
  import warp as wp
  
++from robodojo_runtime.camera_readiness import read_replicator_annotator
++
 +class CameraNotReady(RuntimeError):
 +    """A render product has not produced its first sensor frame yet."""
 +
@@ -125,7 +127,7 @@ index 39fbec1..d0ec4ce 100644
  ANNOTATOR_SPEC = {
      "rgb": {"name": "rgba", "channels": 4, "dtype": wp.uint8},
      "rgba": {"name": "rgba", "channels": 4, "dtype": wp.uint8},
-@@ -103,6 +126,14 @@ wp.overload(
+@@ -103,6 +128,14 @@ wp.overload(
      },
  )
  
@@ -140,7 +142,7 @@ index 39fbec1..d0ec4ce 100644
  
  class CameraView(XFormPrim):
      """Provides high level functions to deal tiled/batched data from cameras
-@@ -192,23 +223,38 @@ class CameraView(XFormPrim):
+@@ -192,23 +225,38 @@ class CameraView(XFormPrim):
              visibilities=visibilities,
              reset_xform_properties=reset_xform_properties,
          )
@@ -193,7 +195,7 @@ index 39fbec1..d0ec4ce 100644
  
      def _get_tiled_resolution(self, num_cameras, resolution) -> Tuple[int, int]:
          """Calculate the resolution for the tiled sensor based on the number of cameras and individual camera resolution.
-@@ -225,10 +271,8 @@ class CameraView(XFormPrim):
+@@ -225,10 +273,8 @@ class CameraView(XFormPrim):
  
          return (num_columns * resolution[0], num_rows * resolution[1])
  
@@ -205,7 +207,7 @@ index 39fbec1..d0ec4ce 100644
          self.tiled_resolution = self._get_tiled_resolution(len(self.prims), self.camera_resolution)
          self._render_product = rep.create.render_product_tiled(
              cameras=self.prim_paths,
-@@ -237,27 +281,19 @@ class CameraView(XFormPrim):
+@@ -237,27 +283,19 @@ class CameraView(XFormPrim):
          )
          # define the annotators based on defined types
          self._render_product_path = self._render_product.path
@@ -243,7 +245,19 @@ index 39fbec1..d0ec4ce 100644
              annotator.attach(self._render_product_path)
  
      def get_data(
-@@ -308,6 +344,14 @@ class CameraView(XFormPrim):
+@@ -300,7 +338,10 @@ class CameraView(XFormPrim):
+         else:
+             output_device = "cuda"
+         # get the linear sensor data from the tiled annotator and (if needed) slice it to get only the RGB data
+-        data = self._annotators[spec["name"]].get_data(device=output_device)
++        data = read_replicator_annotator(
++            self._annotators[spec["name"]].get_data, device=output_device,
++            camera=self.prim_paths, annotator=annotator_type, not_ready=CameraNotReady,
++        )
+         # check whether returned data is a dict (used for segmentation)
+         if isinstance(data, dict):
+             tiled_data: wp.array = data["data"]
+@@ -308,6 +349,14 @@ class CameraView(XFormPrim):
          else:
              tiled_data: wp.array = data
              info = {}
@@ -1533,7 +1547,7 @@ index 470619e..0ab52c5 100644
          """Restore all scene objects to their saved eval-layout poses.
  
 diff --git a/robodojo_runtime/_source/src/collect_client/collect_env.py b/robodojo_runtime/_source/src/collect_client/collect_env.py
-index 9acfde1..e351434 100644
+index 9acfde1..764953d 100644
 --- a/robodojo_runtime/_source/src/collect_client/collect_env.py
 +++ b/robodojo_runtime/_source/src/collect_client/collect_env.py
 @@ -85,8 +85,9 @@ def create_collect_env(config, app, **kwargs):
@@ -1547,7 +1561,30 @@ index 9acfde1..e351434 100644
              self.collect_cfg = config.collect_cfg
              self.task_name = self.collect_cfg.get("task_name", None)
              self.save_dir = self.collect_cfg.get("save_dir", os.path.join(ROOT_DIR, "collect_result"))
-@@ -195,11 +196,15 @@ def create_collect_env(config, app, **kwargs):
+@@ -171,7 +172,7 @@ def create_collect_env(config, app, **kwargs):
+             # this, get_reward() sees a non-empty check list and reports 0.
+             self.run_reward()
+ 
+-        def setup_scene(self):
++        def setup_scene(self, *, retry_candidate_camera=False):
+             self.scene_manager.apply_saved_poses(env_idx_list=list(range(self.num_envs)))
+             success, unstable_envs = self.scene_manager.layout_manager.check_layout_stability(self)
+             unstable_envs = [idx for idx in set(unstable_envs) if idx < self.num_envs]
+@@ -187,7 +188,12 @@ def create_collect_env(config, app, **kwargs):
+                 self.sim_step()
+                 if idx % 5 == 0:
+                     self.render()
+-                    self.obs_manager.get_obs()
++                    if retry_candidate_camera:
++                        from env.camera_manager.capture.camera_view import CameraNotReady
++                        from robodojo_runtime.camera_readiness import retry_candidate_observation
++                        retry_candidate_observation(self.obs_manager.get_obs, self.render, CameraNotReady)
++                    else:
++                        self.obs_manager.get_obs()
+ 
+         def close(self):
+             self.obs_manager.reset()
+@@ -195,11 +201,15 @@ def create_collect_env(config, app, **kwargs):
  
          def _post_setup_scene(self, sim):
              super()._post_setup_scene(sim)
@@ -1565,7 +1602,7 @@ index 9acfde1..e351434 100644
              for _ in range(decimation):
                  super().step(meta_control_list=meta_control_list)
                  self.sim_step(render=False)
-@@ -216,6 +221,33 @@ def create_collect_env(config, app, **kwargs):
+@@ -216,6 +226,33 @@ def create_collect_env(config, app, **kwargs):
                  self.step([env_idx])
              self.reward_manager.step([env_idx])
  
@@ -1600,7 +1637,7 @@ index 9acfde1..e351434 100644
          def run_control_seq(self, seq, frame_callback=None):
              """Execute a per-frame control sequence, recording an observation
 diff --git a/robodojo_runtime/bridge.py b/robodojo_runtime/bridge.py
-index a7d2463..cd254b0 100644
+index a7d2463..82569cc 100644
 --- a/robodojo_runtime/bridge.py
 +++ b/robodojo_runtime/bridge.py
 @@ -14,9 +14,9 @@
@@ -1624,7 +1661,7 @@ index a7d2463..cd254b0 100644
  
  logger = logging.getLogger(__name__)
  JOINT_KEYS = (
-@@ -46,32 +47,39 @@ JOINT_KEYS = (
+@@ -46,35 +47,45 @@ JOINT_KEYS = (
  DEFAULT_ACTION_DIMS = (6, 6, 1, 1)
  
  
@@ -1654,7 +1691,7 @@ index a7d2463..cd254b0 100644
 +    _reset_layouts(env, [template] * env.num_envs, fresh)
 +
 +
-+def _reset_layouts(env, layouts, seeds) -> None:
++def _reset_layouts(env, layouts, seeds, *, retry_candidate_camera=False) -> None:
 +    """Run the normal task reset with explicit layouts and simulation seeds."""
      env.traj_recorder.reset_all()
 -    env.env_seeds = fresh
@@ -1676,8 +1713,15 @@ index a7d2463..cd254b0 100644
 +            cls.reset(env, seed=seeds)
              break
      env.obs_manager.reset()
-     env.setup_scene()
-@@ -278,10 +286,46 @@ def validate_action(action: dict, action_type: str, action_dims=DEFAULT_ACTION_D
+-    env.setup_scene()
++    if retry_candidate_camera:
++        env.setup_scene(retry_candidate_camera=True)
++    else:
++        env.setup_scene()
+     env.robot_manager.set_origin_endpose()
+     env.robot_manager.set_robot_init_state()
+     env.reward_manager.init_state()
+@@ -278,10 +289,46 @@ def validate_action(action: dict, action_type: str, action_dims=DEFAULT_ACTION_D
      return result
  
  
@@ -1725,7 +1769,7 @@ index a7d2463..cd254b0 100644
          self._closed = False
          self.env = None
          self.app = None
-@@ -304,6 +348,14 @@ class NativeEnv:
+@@ -304,6 +351,14 @@ class NativeEnv:
          self._terminated = False
          self._truncated = False
          self._last_obs = None
@@ -1740,7 +1784,7 @@ index a7d2463..cd254b0 100644
          from isaaclab.app import AppLauncher
  
          parser = argparse.ArgumentParser()
-@@ -311,22 +363,42 @@ class NativeEnv:
+@@ -311,22 +366,42 @@ class NativeEnv:
          args = parser.parse_args([])
          args.headless = task_config.get("headless", True)
          args.enable_cameras = True
@@ -1787,7 +1831,7 @@ index a7d2463..cd254b0 100644
              try:
                  self.close(False)
              except Exception:
-@@ -364,25 +436,8 @@ class NativeEnv:
+@@ -364,25 +439,8 @@ class NativeEnv:
          if self._last_obs is not None and (self._terminated or self._truncated):
              return self._last_obs
          native = self.get_native_obs()
@@ -1815,7 +1859,7 @@ index a7d2463..cd254b0 100644
  
      def apply_action(
          self, action: dict, action_type: str = "joint", *, eval_fair: bool = False
-@@ -449,15 +504,32 @@ class NativeEnv:
+@@ -449,15 +507,32 @@ class NativeEnv:
          if threading.current_thread() is not threading.main_thread():
              raise RuntimeError("Isaac teardown must run on the main thread")
          self._closed = True
@@ -1850,7 +1894,7 @@ index a7d2463..cd254b0 100644
              if clear_cache:
                  import gc
  
-@@ -469,16 +541,16 @@ class NativeEnv:
+@@ -469,16 +544,16 @@ class NativeEnv:
              manager = getattr(getattr(self.env, "obs_manager", None), "capture_manager", None)
          destroy = getattr(manager, "destroy", None)
          if callable(destroy):
@@ -1874,7 +1918,7 @@ index a7d2463..cd254b0 100644
          import omni.replicator.core as rep
          from omni.syntheticdata import SyntheticData
  
-@@ -487,17 +559,30 @@ class NativeEnv:
+@@ -487,17 +562,30 @@ class NativeEnv:
          SyntheticData.Get().reset(usd=False)
          rep.orchestrator.set_capture_on_play(False)
          rep.orchestrator.stop()
@@ -1909,7 +1953,7 @@ index a7d2463..cd254b0 100644
              try:
                  result = getattr(native, method)(*args)
                  connection.send((True, result))
-@@ -511,12 +596,18 @@ def _worker(connection, task_config: dict) -> None:
+@@ -511,12 +599,18 @@ def _worker(connection, task_config: dict) -> None:
          connection.send((False, traceback.format_exc()))
      finally:
          if native is not None:
@@ -1930,7 +1974,7 @@ index a7d2463..cd254b0 100644
          context = multiprocessing.get_context("spawn")
          self.connection, child = context.Pipe()
          self.process = context.Process(target=_worker, args=(child, task_config))
-@@ -536,10 +627,15 @@ class _RemoteEnv:
+@@ -536,10 +630,15 @@ class _RemoteEnv:
          return result
  
      def call(self, method: str, *args):
@@ -1946,7 +1990,7 @@ index a7d2463..cd254b0 100644
          try:
              self.call("close", clear_cache)
          finally:
-@@ -548,15 +644,19 @@ class _RemoteEnv:
+@@ -548,15 +647,19 @@ class _RemoteEnv:
  
  
  class VectorEnv:
@@ -1968,7 +2012,7 @@ index a7d2463..cd254b0 100644
      def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
          if n_envs <= 0 or len(env_seeds) != n_envs:
              raise ValueError("n_envs must be positive with one seed per slot")
-@@ -565,6 +665,16 @@ class VectorEnv:
+@@ -565,6 +668,16 @@ class VectorEnv:
          self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
          self._closed = False
          self.envs = []
@@ -1985,7 +2029,7 @@ index a7d2463..cd254b0 100644
          try:
              for index in range(n_envs):
                  config = dict(task_config)
-@@ -595,12 +705,19 @@ class VectorEnv:
+@@ -595,12 +708,19 @@ class VectorEnv:
          )
          if len(set(indices)) != len(indices) or any(i < 0 or i >= self.n_envs for i in indices):
              raise IndexError("invalid or duplicate environment index")
@@ -2005,7 +2049,7 @@ index a7d2463..cd254b0 100644
          return [self._call(i, "get_obs") for i in range(self.n_envs)]
  
      def step(self, actions) -> tuple:
-@@ -621,7 +738,11 @@ class VectorEnv:
+@@ -621,7 +741,11 @@ class VectorEnv:
              raise ValueError("actions must have shape (N, positive H, sum(action_dims))")
          if not np.isfinite(actions).all():
              raise ValueError("actions must be finite")
@@ -2018,7 +2062,7 @@ index a7d2463..cd254b0 100644
          obs, rewards, terminated, truncated, infos = zip(*results)
          return (
              list(obs),
-@@ -633,10 +754,15 @@ class VectorEnv:
+@@ -633,10 +757,15 @@ class VectorEnv:
  
      def check_seeds(self, seeds: list[int]) -> list[bool]:
          """Validate seeds against the native layout inventory."""
@@ -2034,6 +2078,44 @@ index a7d2463..cd254b0 100644
          if self._closed:
              return
          if self.n_envs == 1 and threading.current_thread() is not threading.main_thread():
+diff --git a/robodojo_runtime/camera_readiness.py b/robodojo_runtime/camera_readiness.py
+new file mode 100644
+index 0000000..7436d49
+--- /dev/null
++++ b/robodojo_runtime/camera_readiness.py
+@@ -0,0 +1,32 @@
++"""Narrow detection and bounded retry for transient camera readiness."""
++
++import time
++
++
++def read_replicator_annotator(read, *, device, camera, annotator, not_ready):
++    """Translate only Replicator's known missing overscan metadata failure."""
++    try:
++        return read(device=device)
++    except TypeError as error:
++        frame = error.__traceback__
++        while frame is not None and frame.tb_next is not None:
++            frame = frame.tb_next
++        code = frame.tb_frame.f_code if frame is not None else None
++        path = code.co_filename.replace('\\', '/') if code else ''
++        if (str(error) == "unsupported operand type(s) for -: 'NoneType' and 'NoneType'"
++                and code is not None and code.co_name == '_resize_data_for_overscan'
++                and '/omni/replicator/core/scripts/utils/annotator_utils.py' in path):
++            raise not_ready(f"Camera {camera}: annotator {annotator} overscan metadata is not ready") from error
++        raise
++
++
++def retry_candidate_observation(read, render, not_ready, *, attempts=20, timeout_s=30):
++    """Retry only an explicitly unready observation without stepping physics."""
++    deadline = time.monotonic() + timeout_s
++    for attempt in range(attempts):
++        try:
++            return read()
++        except not_ready as error:
++            if attempt + 1 == attempts or time.monotonic() >= deadline:
++                raise RuntimeError(f"Candidate camera was not ready after {attempt + 1} attempts: {error}") from error
++            render()
 diff --git a/robodojo_runtime/gpu_binding.py b/robodojo_runtime/gpu_binding.py
 new file mode 100644
 index 0000000..badf06e
@@ -2402,7 +2484,7 @@ index 0000000..41b4e36
 +        raise RuntimeError(f"MDL binding mismatch for {prim_path}: expected {material_path}")
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..8c9eaac
+index 0000000..b84b2f6
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
 @@ -0,0 +1,581 @@
@@ -2454,7 +2536,7 @@ index 0000000..8c9eaac
 +def _reset_validated(env, layouts, seeds):
 +    from utils.cluttered_generator import UnStableError
 +
-+    _reset_layouts(env, layouts, seeds)
++    _reset_layouts(env, layouts, seeds, retry_candidate_camera=True)
 +    unstable = [i for i, success in enumerate(env.success) if not success]
 +    if unstable:
 +        raise UnStableError(f"Unstable scene in reset candidate lanes {unstable}")
@@ -3836,6 +3918,90 @@ index 0000000..6bf918e
 +    assert len(launches) == (0 if tiled else 1)
 +    if not tiled:
 +        assert launches[0]["dim"] == (1, 3, 4)
+diff --git a/tests/test_candidate_camera_readiness.py b/tests/test_candidate_camera_readiness.py
+new file mode 100644
+index 0000000..c034097
+--- /dev/null
++++ b/tests/test_candidate_camera_readiness.py
+@@ -0,0 +1,78 @@
++import random
++
++import pytest
++
++from robodojo_runtime.camera_readiness import read_replicator_annotator, retry_candidate_observation
++
++
++class CameraNotReady(RuntimeError):
++    pass
++
++
++def failing_overscan(filename):
++    namespace = {}
++    exec(compile('def _resize_data_for_overscan():\n    return None - None\n', filename, 'exec'), namespace)
++    return lambda **kwargs: namespace['_resize_data_for_overscan']()
++
++
++def read(fn):
++    return read_replicator_annotator(fn, device='cuda', camera=['/camera'],
++                                     annotator='rgb', not_ready=CameraNotReady)
++
++
++def test_exact_replicator_overscan_failure_is_retryable():
++    fn = failing_overscan('/opt/omni.replicator.core/omni/replicator/core/scripts/utils/annotator_utils.py')
++    with pytest.raises(CameraNotReady, match='overscan metadata') as exc:
++        read(fn)
++    assert isinstance(exc.value.__cause__, TypeError)
++
++
++@pytest.mark.parametrize('filename', ['/tmp/annotator_utils.py', '/tmp/other.py'])
++def test_same_type_error_from_other_code_is_not_reclassified(filename):
++    with pytest.raises(TypeError, match='NoneType'):
++        read(failing_overscan(filename))
++
++
++def test_other_type_error_from_replicator_is_not_reclassified():
++    namespace = {}
++    exec(compile('def _resize_data_for_overscan():\n    return 1 + "bad"\n',
++                 '/opt/omni.replicator.core/omni/replicator/core/scripts/utils/annotator_utils.py', 'exec'), namespace)
++    with pytest.raises(TypeError, match='unsupported operand'):
++        read(lambda **kwargs: namespace['_resize_data_for_overscan']())
++
++
++def test_retry_only_unready_then_succeeds_without_rng_or_physics():
++    events = []
++    generator = random.Random(123)
++    rng_before = generator.getstate()
++    calls = iter([CameraNotReady('not ready'), CameraNotReady('still not ready'), 'frame'])
++    def read_frame():
++        events.append('read')
++        value = next(calls)
++        if isinstance(value, Exception):
++            raise value
++        return value
++    assert retry_candidate_observation(read_frame, lambda: events.append('render'), CameraNotReady) == 'frame'
++    assert events == ['read', 'render', 'read', 'render', 'read']
++    assert generator.getstate() == rng_before
++
++
++def test_success_has_no_extra_render_and_unknown_error_propagates():
++    events = []
++    assert retry_candidate_observation(lambda: 'frame', lambda: events.append('render'), CameraNotReady) == 'frame'
++    assert events == []
++    with pytest.raises(ValueError, match='bad sensor'):
++        retry_candidate_observation(lambda: (_ for _ in ()).throw(ValueError('bad sensor')),
++                                    lambda: events.append('render'), CameraNotReady)
++    assert events == []
++
++
++def test_permanent_unready_is_bounded_and_chained():
++    events = []
++    def fail():
++        events.append('read')
++        raise CameraNotReady('empty')
++    with pytest.raises(RuntimeError, match='after 3 attempts') as exc:
++        retry_candidate_observation(fail, lambda: events.append('render'), CameraNotReady, attempts=3)
++    assert isinstance(exc.value.__cause__, CameraNotReady)
++    assert events == ['read', 'render', 'read', 'render', 'read']
 diff --git a/tests/test_cleanup.py b/tests/test_cleanup.py
 index 8b3cb7f..f9e7ee4 100644
 --- a/tests/test_cleanup.py
