@@ -185,9 +185,11 @@ OpenVLA-OFT GRPO（ManiSkill 与 LIBERO）
 5. 在终端指标表或 TensorBoard（目录位于 ``logs/<timestamp>-maniskill_libero_grpo_openvlaoft/`` ）中确认同时出现 ``env/libero_10/success_once`` （初始约 0.2）、 ``env/maniskill/success_once`` （初始约 0.09）和汇总的 ``env/success_once`` 。eval 和 rollout 指标采用同样的 ``<group>/<name>/<metric>`` 命名，视频保存在 ``<video_base_dir>/seed_<n>/<name>/`` 。如需查看各环境耗时，可设置 ``runner.per_worker_log: True`` 并查看 ``time/env/interact`` 。
 
 OpenPI 三仿真器 PPO
-~~~~~~~~~~~~~~~~~
+~~~~~~~~~~~~~~~~~~~~
 
 ``libero_robodojo_robolab_ppo_openpi_pi05`` 配置用 PPO 同时在三个仿真器上训练同一个共享的 OpenPI π₀.₅ policy。三个环境分别使用各自的相机布局、状态维度、动作维度（7、14、8）和独立 Python 环境。
+
+使用多个 pipeline stage 时，可开启 ``env.train.envs.robolab.share_world_across_stages`` ，让每个 RoboLab worker 的各个 stage 合用一个 Isaac Sim 实例。批处理与重置方式见 :doc:`RoboLab 训练与评测 <../examples/embodied/robolab>` 。
 
 前置条件：
 

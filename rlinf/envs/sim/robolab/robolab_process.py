@@ -98,6 +98,7 @@ class RoboLabProcess:
         self.timeline = omni.timeline.get_timeline_interface()
         self.kit_app = omni.kit.app.get_app()
         self.num_envs = settings["num_envs"]
+        self._init_stage_observations(settings.get("lanes_per_stage", self.num_envs))
         self.max_steps = settings["max_episode_steps"]
         self.auto_reset = bool(settings.get("auto_reset", False))
         self.steps = np.zeros(self.num_envs, dtype=np.int32)
@@ -108,6 +109,23 @@ class RoboLabProcess:
         self.last_obs = None
         self.run_index = -1
         self.episode_open = False
+
+    def _init_stage_observations(self, lanes_per_stage: int) -> None:
+        if lanes_per_stage <= 0 or self.num_envs % lanes_per_stage:
+            raise ValueError("lanes_per_stage must be a positive divisor of num_envs")
+        self.lanes_per_stage = lanes_per_stage
+        self._stopped_slots: dict[int, dict[str, np.ndarray]] = {}
+
+    def _capture_stopped_stages(self, previously_active: np.ndarray) -> None:
+        """Hold the last observation of a stage while other stages advance PhysX."""
+        for first in range(0, self.num_envs, self.lanes_per_stage):
+            end = first + self.lanes_per_stage
+            if previously_active[first:end].any() and self.finished[first:end].all():
+                for env_id in range(first, end):
+                    if env_id not in self._stopped_slots:
+                        self._stopped_slots[env_id] = self._snapshot_slot_obs(
+                            self.last_obs, env_id
+                        )
 
     def ready(self) -> dict:
         """Return metadata after Isaac and the RoboLab environment are ready."""
@@ -151,6 +169,8 @@ class RoboLabProcess:
                     int(self.episode_indices[env_id]), env_ids=[env_id]
                 )
         indices = ids.cpu().numpy()
+        for env_id in id_list:
+            self._stopped_slots.pop(env_id, None)
         self.steps[indices] = 0
         self.finished[indices] = False
         self.success[indices] = 0
@@ -171,6 +191,8 @@ class RoboLabProcess:
         wrist_images = images["wrist_cam"].detach().cpu().numpy()
         arm_joint_pos = proprio["arm_joint_pos"].detach().cpu().numpy()
         gripper_pos = proprio["gripper_pos"].detach().cpu().numpy()
+        if self._stopped_slots:
+            slot_overrides = self._stopped_slots | (slot_overrides or {})
         if slot_overrides:
             main_images = main_images.copy()
             wrist_images = wrist_images.copy()
@@ -225,6 +247,7 @@ class RoboLabProcess:
         """Reset all or selected environment slots."""
         if env_ids is None:
             self._finish_episode()
+            self._stopped_slots.clear()
             self.env.reset_eval_state()
             # RoboLab's evaluator resets twice before taking the first action.
             self.last_obs, _ = self.env.reset(seed=seed)
@@ -264,6 +287,7 @@ class RoboLabProcess:
         newly_finished = np.zeros(self.num_envs, dtype=bool)
         terminal_slots: dict[int, dict[str, np.ndarray]] = {}
         frames: list[np.ndarray] = []
+        shared = self.lanes_per_stage < self.num_envs
         for index in range(horizon):
             if self.finished.all():
                 break
@@ -311,6 +335,13 @@ class RoboLabProcess:
                 terminations[env_id, index] = bool(native_success is True)
                 truncations[env_id, index] = not terminations[env_id, index]
 
+            if (
+                shared
+                and (collect_frames or not self.auto_reset)
+                and (active & self.finished).any()
+            ):
+                self._capture_stopped_stages(active)
+
         did_auto_reset = self.auto_reset and bool(newly_finished.any())
         final_observation = (
             self._pack_obs(self.last_obs, slot_overrides=terminal_slots)
@@ -349,13 +380,28 @@ class RoboLabProcess:
         """Resize the third-person camera to the video frame size."""
         images = raw["image_obs"]["over_shoulder_left_camera"].detach().cpu().numpy()
         return np.stack(
-            [self._image_tools.resize_with_pad(image, 224, 224) for image in images]
+            [
+                self._image_tools.resize_with_pad(
+                    self._stopped_slots[env_id]["main_image"]
+                    if env_id in self._stopped_slots
+                    else image,
+                    224,
+                    224,
+                )
+                for env_id, image in enumerate(images)
+            ]
         )
 
     def render_camera(self, camera_name: str, env_id: int) -> np.ndarray:
         """Return one native camera frame without stepping."""
         if self.last_obs is None:
             raise RuntimeError("Reset RoboLab before reading a camera")
+        if env_id in self._stopped_slots:
+            key = {
+                "over_shoulder_left_camera": "main_image",
+                "wrist_cam": "wrist_image",
+            }[camera_name]
+            return self._stopped_slots[env_id][key]
         return self.last_obs["image_obs"][camera_name][env_id].detach().cpu().numpy()
 
     def get_status(self) -> list[dict[str, Any]]:
@@ -363,11 +409,15 @@ class RoboLabProcess:
         statuses = []
         for env_id, result in enumerate(self.env.get_env_results()):
             native_success = result["success"]
+            if native_success is not None:
+                steps = int(result["step"])
+            elif env_id in self._stopped_slots:
+                steps = int(self.steps[env_id])
+            else:
+                steps = int(self.env.episode_length_buf[env_id].item())
             statuses.append(
                 {
-                    "steps": int(result["step"])
-                    if native_success is not None
-                    else int(self.env.episode_length_buf[env_id].item()),
+                    "steps": steps,
                     "step_limit": int(self.env.max_episode_length),
                     "success": native_success,
                     "terminated": bool(self.finished[env_id] and self.success[env_id]),
@@ -385,8 +435,10 @@ class RoboLabProcess:
         self._closed = True
         if self.env is not None:
             try:
-                self._finish_episode()
-                self.env.close()
+                try:
+                    self._finish_episode()
+                finally:
+                    self.env.close()
             except Exception:
                 self.logger.exception("Failed to close the RoboLab environment")
             finally:

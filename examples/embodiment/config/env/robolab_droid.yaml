@@ -1,4 +1,5 @@
 env_type: robolab
+share_world_across_stages: false
 total_num_envs: 1
 auto_reset: false
 ignore_terminations: false
