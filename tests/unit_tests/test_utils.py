@@ -757,6 +757,52 @@ def test_lingbot_recompute_restores_action_layout_before_masking(monkeypatch):
     assert metrics["actor/rollout_train_joint_logprob_gap_max"] == pytest.approx(8.0e-4)
 
 
+def test_embodied_actor_recompute_uses_executed_actions_for_gap_and_old_logprobs(
+    monkeypatch,
+):
+    monkeypatch.setattr(
+        "rlinf.workers.actor.embodied_fsdp_actor_worker.clear_memory", lambda: None
+    )
+    actor = object.__new__(EmbodiedFSDPActor)
+    actor.cfg = OmegaConf.create(
+        {
+            "actor": {"micro_batch_size": 2, "model": {"model_type": "openpi"}},
+            "algorithm": {
+                "importance_sampling_fix": True,
+                "max_recompute_logprob_gap": 0.1,
+            },
+        }
+    )
+    actor.device = torch.device("cpu")
+    actor.amp_context = nullcontext()
+    actor.model = _ReplayModel(offset=0.0)
+
+    mask = torch.tensor([[True, False, False], [True, True, True], [False] * 3])
+    behavior = torch.full((3, 3, 2), -1.0)
+    expected = behavior.masked_fill(~mask.unsqueeze(-1), 100.0)
+    expected[0, 0, 0] += 0.05
+    batch = {
+        "prev_logprobs": behavior,
+        "forward_inputs": {"expected_logprobs": expected, "executed_mask": mask},
+        "loss_mask": mask.any(dim=-1, keepdim=True),
+    }
+
+    metrics = inspect.unwrap(EmbodiedFSDPActor.recompute_prev_logprobs)(actor, batch)
+
+    torch.testing.assert_close(
+        batch["rollout_logprobs"], behavior.masked_fill(~mask.unsqueeze(-1), 0)
+    )
+    torch.testing.assert_close(
+        batch["prev_logprobs"], expected.masked_fill(~mask.unsqueeze(-1), 0)
+    )
+    assert metrics["actor/rollout_train_joint_logprob_gap_max"] == pytest.approx(
+        0.05, abs=1e-7
+    )
+    assert metrics["actor/rollout_train_logprob_gap"] == pytest.approx(
+        0.05 / (mask.sum().item() * 2), abs=1e-7
+    )
+
+
 @pytest.mark.parametrize(
     (
         "logprob_type",

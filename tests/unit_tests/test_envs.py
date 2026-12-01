@@ -1199,7 +1199,10 @@ def test_robodojo_shared_world_checks_runtime_before_construction(
         ]
 
 
-def test_robodojo_shared_world_stage_and_auto_reset_routing(monkeypatch):
+@pytest.mark.parametrize("enable_online_lerobot", [False, True])
+def test_robodojo_shared_world_stage_and_auto_reset_routing(
+    monkeypatch, enable_online_lerobot
+):
     import sys
     from pathlib import Path
     from types import SimpleNamespace
@@ -1309,7 +1312,7 @@ def test_robodojo_shared_world_stage_and_auto_reset_routing(monkeypatch):
     worker.enable_eval = False
     worker.train_enable_offload = False
     worker.use_external_reward_model = False
-    worker.enable_online_lerobot = True
+    worker.enable_online_lerobot = enable_online_lerobot
     worker.last_obs_list = []
     worker.last_intervened_info_list = []
     worker.env_list = worker._setup_env_and_wrappers(
@@ -1344,12 +1347,18 @@ def test_robodojo_shared_world_stage_and_auto_reset_routing(monkeypatch):
     assert output.env_infos["_final_observation"].tolist() == [False, True, False, True]
     assert metrics["return"].tolist() == [0.5, 1.0]
     assert worker.env_list[1].elapsed_steps.tolist() == [3, 0, 3, 0]
-    assert payload["valid_action_mask"].tolist() == [
+    executed_mask = output.transition.executed_mask
+    assert executed_mask is not None
+    assert executed_mask.tolist() == [
         [True, True, True],
         [True, False, False],
         [True, True, True],
         [True, True, False],
     ]
+    if enable_online_lerobot:
+        torch.testing.assert_close(payload["valid_action_mask"], executed_mask)
+    else:
+        assert payload["valid_action_mask"] is None
 
 
 def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
@@ -1430,11 +1439,11 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     assert truncations[:, -1].tolist() == [False, True]
     assert infos[0]["episode"]["return"].tolist() == [1.0, 0.0]
     assert infos[0]["episode"]["episode_len"].tolist() == [2, 3]
-    assert "executed_mask" not in infos[0]
-    assert infos[0]["valid_action_mask"].tolist() == [
+    assert infos[0]["executed_mask"].tolist() == [
         [True, True, False, False, False],
         [True, True, True, False, False],
     ]
+    torch.testing.assert_close(infos[0]["valid_action_mask"], infos[0]["executed_mask"])
 
     # A second chunk without reset (auto_reset=False) must keep already-done slots latched
     # and not re-add reward or increment elapsed_steps.
@@ -1447,9 +1456,13 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     assert truncations2[:, -1].tolist() == [False, False]
     assert infos2[0]["episode"]["return"].tolist() == [1.0, 0.0]
     assert infos2[0]["episode"]["episode_len"].tolist() == [2, 3]
+    assert not infos2[0]["executed_mask"].any()
 
 
-def test_robodojo_no_video_separates_natural_termination_from_timeout(monkeypatch):
+@pytest.mark.parametrize("report_counts", [False, True])
+def test_robodojo_no_video_separates_natural_termination_from_timeout(
+    monkeypatch, report_counts
+):
     from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
 
     raw_obs = [
@@ -1489,12 +1502,15 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout(monkeypatc
         class Step:
             def remote(self, actions):
                 del actions
+                info = {"success": True}
+                if report_counts:
+                    info["executed_steps"] = 2
                 return (
                     raw_obs,
                     [0.0],
                     [True],
                     [False],
-                    [{"success": True, "executed_steps": 2}],
+                    [info],
                 )
 
         step = Step()
@@ -1512,11 +1528,16 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout(monkeypatc
     )
     assert terminations[:, -1].tolist() == [True]
     assert truncations[:, -1].tolist() == [False]
-    assert infos[0]["episode"]["episode_len"].tolist() == [2]
+    assert infos[0]["episode"]["episode_len"].tolist() == [2 if report_counts else 5]
+    if report_counts:
+        assert infos[0]["executed_mask"].tolist() == [[True, True, False, False, False]]
+    else:
+        assert "executed_mask" not in infos[0]
 
     # save_video=False, ignore_terminations=True (eval): after success, elapsed_steps still
     # advances by full chunk horizon and emits truncated=True at max_episode_steps.
     env_eval = _make_env(ignore_terminations=True, max_episode_steps=5)
+    env_eval.cfg.is_eval = True
     env_eval._process = NaturalTermProcess()
     _, _, eval_term, eval_trunc, eval_infos = env_eval.chunk_step(
         np.zeros((1, 5, 14), dtype=np.float32)
@@ -1525,6 +1546,7 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout(monkeypatc
     assert eval_trunc[:, -1].tolist() == [True]
     assert eval_infos[0]["episode"]["episode_len"].tolist() == [5]
     assert eval_infos[0]["episode"]["success_once"].tolist() == [True]
+    assert "executed_mask" not in eval_infos[0]
 
 
 def test_robodojo_init_env_defaults_eula(monkeypatch):

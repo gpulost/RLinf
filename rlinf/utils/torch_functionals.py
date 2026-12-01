@@ -16,6 +16,19 @@ import torch
 import torch.nn.functional as F
 
 
+def mask_action_logprobs(
+    logprobs: torch.Tensor, executed_mask: torch.Tensor
+) -> torch.Tensor:
+    """Zero unexecuted slots in [batch, chunk, ...] action logprobs."""
+    if logprobs.shape[:2] != executed_mask.shape:
+        raise ValueError(
+            f"Expected action logprobs starting with {tuple(executed_mask.shape)} "
+            f"to match executed_mask, found {tuple(logprobs.shape)}."
+        )
+    mask = executed_mask.reshape(*executed_mask.shape, *([1] * (logprobs.ndim - 2)))
+    return logprobs.masked_fill(~mask, 0)
+
+
 def pad_tensor_to_length(tensors, max_seq_len, pad_token_id, left_pad=False):
     """
     pad a 2D tensors (e.g. responses, logprobs) in the last dim to max_seq_length.

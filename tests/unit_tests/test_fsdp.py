@@ -1283,6 +1283,129 @@ def _embodied_batch(steps, trajectories, marker=0.0, done_at=None):
     }
 
 
+@pytest.mark.parametrize("chunk_size", [3, 50])
+def test_embodied_ppo_backpropagates_only_through_executed_action_logprobs(
+    chunk_size, monkeypatch
+):
+    from contextlib import nullcontext
+
+    from rlinf.data.schema.embodied_types import (
+        EnvPart,
+        EnvTransition,
+        PolicyOutput,
+        PolicyPart,
+        Trajectory,
+        TrajectoryKey,
+        TrajectorySource,
+        TrajectoryStep,
+    )
+    from rlinf.hybrid_engines.fsdp.strategy.fsdp2 import FSDP2Strategy
+    from rlinf.utils.nested_dict_process import process_nested_dict_for_train
+    from rlinf.workers.actor.embodied_fsdp_actor_worker import EmbodiedFSDPActor
+
+    batch_size, action_dim = 4, 2
+    counts = torch.tensor([1, chunk_size - 1, chunk_size, 0])
+    mask = torch.arange(chunk_size) < counts[:, None]
+    active = counts[:, None] > 0
+    logprobs = torch.full((batch_size, chunk_size, action_dim), -1.0)
+    values = torch.zeros(batch_size, 1)
+    sources = [TrajectorySource(TrajectoryKey(0, 0, 0, 0, 0), batch_size)]
+    env = EnvPart(sources=sources, transition=EnvTransition(executed_mask=mask))
+
+    class ActionPolicy(nn.Module):
+        def __init__(self, new):
+            super().__init__()
+            self.logprobs = nn.Parameter(new.clone())
+
+        def forward(self, **kwargs):
+            return {"logprobs": self.logprobs, "values": values}
+
+    actor = object.__new__(EmbodiedFSDPActor)
+    actor.cfg = OmegaConf.create(
+        {
+            "actor": {
+                "model": {"model_type": "openpi", "action_dim": action_dim},
+                "fsdp_config": {"enable_gradient_accumulation": False},
+            },
+            "algorithm": {
+                "adv_type": "gae",
+                "loss_type": "actor_critic",
+                "reward_type": "chunk_level",
+                "logprob_type": "chunk_level",
+                "clip_ratio_high": 0.2,
+                "clip_ratio_low": 0.2,
+                "value_clip": 0.2,
+                "huber_delta": 1.0,
+                "entropy_bonus": 0.0,
+            },
+            "runner": {"task_type": "embodied"},
+        }
+    )
+    actor._strategy = FSDP2Strategy(actor.cfg.actor, world_size=1)
+    actor.device = torch.device("cpu")
+    actor.amp_context = nullcontext()
+    actor.grad_scaler = torch.amp.GradScaler("cpu", enabled=False)
+    actor.optimizer_steps = actor.critic_warmup_steps = 0
+    actor.enable_sft_co_train = False
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+
+    def train(old, new):
+        step = TrajectoryStep.from_parts(
+            PolicyPart(
+                sources=sources,
+                obs={},
+                output=PolicyOutput(
+                    forward_inputs={"action": torch.zeros_like(old)},
+                    prev_logprobs=old,
+                ),
+            ),
+            env,
+            rewards=None,
+            collect_prev_infos=True,
+            collect_transitions=False,
+            enable_prefix=False,
+            include_final_value=False,
+        )
+        trajectory = Trajectory.from_steps([step])
+        batch = process_nested_dict_for_train(Trajectory.to_batch(trajectory.split(2)))
+        batch.update(
+            advantages=torch.ones_like(values),
+            returns=values,
+            prev_values=values,
+            loss_mask=active,
+        )
+        actor.model = ActionPolicy(new)
+        metrics = {}
+        actor.train_micro_batch(
+            batch, metrics, is_last=True, global_batch_rows=batch_size
+        )
+        return metrics["actor/ratio"][0], actor.model.logprobs.grad
+
+    base_ratio, base_grad = train(logprobs, logprobs)
+    assert base_ratio == pytest.approx(1.0)
+    expected_grad = -mask[:, :, None].expand_as(logprobs).float() / 3
+    torch.testing.assert_close(base_grad, expected_grad)
+
+    padded = logprobs.masked_fill(~mask[:, :, None], float("nan"))
+    for old, new in ((padded, logprobs), (logprobs, padded)):
+        ratio, grad = train(old, new)
+        assert ratio == pytest.approx(base_ratio)
+        torch.testing.assert_close(grad, base_grad)
+
+    changed = logprobs.clone()
+    changed[0, 0, 0] += 0.1
+    for old, new, log_ratio in (
+        (logprobs, changed, 0.1),
+        (changed, logprobs, -0.1),
+    ):
+        ratio, grad = train(old, new)
+        prefix_ratio = torch.exp(torch.tensor(log_ratio))
+        assert ratio == pytest.approx(((prefix_ratio + 2) / 3).item())
+        expected_grad = base_grad.clone()
+        expected_grad[0] *= prefix_ratio
+        torch.testing.assert_close(grad, expected_grad)
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="masked_normalization runs on CUDA"
 )

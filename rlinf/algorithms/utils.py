@@ -16,6 +16,7 @@ from typing import Optional
 
 import torch
 
+from rlinf.utils.torch_functionals import mask_action_logprobs
 from rlinf.utils.utils import masked_mean
 
 
@@ -329,8 +330,10 @@ def preprocess_loss_inputs(
     reward_type: Optional[str] = None,
     versions: Optional[torch.Tensor] = None,
     logprob_mask: Optional[torch.Tensor] = None,
+    executed_mask: Optional[torch.Tensor] = None,
     **kwargs,
 ) -> dict:
+    """Align embodied loss tensors and exclude unexecuted action logprobs."""
     if reward_type == "chunk_level":
         advantages = advantages.flatten()
         if loss_mask is not None:
@@ -344,12 +347,25 @@ def preprocess_loss_inputs(
         if returns is not None:
             returns = returns.flatten()
 
+    proximal_logprobs = kwargs.get("proximal_logprobs", None)
+    rollout_logprobs = kwargs.get("rollout_logprobs", None)
+    if executed_mask is not None:
+        logprobs = mask_action_logprobs(logprobs, executed_mask)
+        old_logprobs = mask_action_logprobs(old_logprobs, executed_mask)
+        if proximal_logprobs is not None:
+            proximal_logprobs = mask_action_logprobs(proximal_logprobs, executed_mask)
+        if rollout_logprobs is not None:
+            rollout_logprobs = mask_action_logprobs(rollout_logprobs, executed_mask)
+
     bsz = logprobs.shape[0]
     # A 3D logprobs tensor [bsz, num_action_chunks, action_dim] already carries
     # this batch's action width, which can vary across heterogeneous envs.
-    action_dim = int(logprobs.shape[-1]) if logprobs.ndim == 3 else single_action_dim
-    proximal_logprobs = kwargs.get("proximal_logprobs", None)
-    rollout_logprobs = kwargs.get("rollout_logprobs", None)
+    if logprobs.ndim == 3:
+        action_dim = logprobs.shape[-1]
+    elif executed_mask is not None and logprobs.ndim == 2:
+        action_dim = 1
+    else:
+        action_dim = single_action_dim
     if logprob_type == "sequence_token_level":
         if logprobs.ndim != 2 or old_logprobs.shape != logprobs.shape:
             raise ValueError(
