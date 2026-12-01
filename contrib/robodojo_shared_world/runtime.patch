@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 2d2f2e5..1eb9c98 100644
+index 2d2f2e5..4a14088 100644
 --- a/README.md
 +++ b/README.md
-@@ -108,13 +108,32 @@ Observations include `full_image`, optional wrist images, flat `state`,
+@@ -108,13 +108,64 @@ Observations include `full_image`, optional wrist images, flat `state`,
  Step returns observations, chunk-total rewards, latched termination/truncation
  arrays of shape `(N,)`, and per-slot info dictionaries. It never auto-resets.
  
@@ -36,8 +36,40 @@ index 2d2f2e5..1eb9c98 100644
 +use isolated slots.
 +
 +Spawned processes require an application entry point guarded with
-+`if __name__ == "__main__"`. The shared world runs in one owned worker
-+process. Restore transfers observable pose, velocity and control state.
++`if __name__ == "__main__"`. The shared world runs in one live Isaac process.
++A dedicated CPU supervisor uses Linux pidfds and subreaper support to clean up
++that worker's private process group, including any reset candidate still running
++when the live worker exits. Each candidate inherits the live worker's session
++and GPU assignment.
++
++Shared-world deadlines are configured in the `shared_world_timeouts` mapping
++inside `task_config`. Values are positive finite seconds and omitted keys use
++these defaults.
++
++| Key | Default | Covers |
++| --- | ---: | --- |
++| `startup` | 600 | Live worker initialization and readiness reply |
++| `call` | 120 | Ordinary RPCs such as `step`, `get_obs`, and `check_seeds` |
++| `reset` | 900 | Full reset RPC, including candidate preparation, cleanup, and live restore |
++| `candidate` | 600 | Candidate startup, settling, and snapshot transfer |
++| `close` | 15 | Close acknowledgement and, separately, graceful Kit exit |
++
++The RPC deadline applies to sending the request and receiving the complete
++reply. A live RPC timeout or disconnect closes the shared vector and starts
++bounded cleanup. Create a fresh `VectorEnv` before continuing. A candidate
++timeout that reaches the caller as a reset error leaves a usable live scene
++eligible for retry because the candidate runs before live restore. Allow room
++in `reset` for the candidate budget, candidate cleanup, and live restore when
++tuning for slower hosts. Once a complete snapshot arrives, the candidate has
++up to five seconds for graceful Kit exit. Forced cleanup uses a two-second
++termination grace followed by up to three seconds for kill and reaping.
++
++`VectorEnv.close()` lets an idle worker acknowledge close before Kit teardown.
++Close during an active call cancels the call and reaps the worker tree.
++Close can be called again after cleanup. The isolated-slot path uses its
++existing lifecycle and configuration.
++
++Restore transfers observable pose, velocity and control state.
 +PhysX solver and contact caches are private to the scene, so exact
 +contact-rich trajectory parity requires independent verification.
 +
@@ -725,7 +757,7 @@ index 9acfde1..e351434 100644
          def run_control_seq(self, seq, frame_callback=None):
              """Execute a per-frame control sequence, recording an observation
 diff --git a/robodojo_runtime/bridge.py b/robodojo_runtime/bridge.py
-index a7d2463..4a2a119 100644
+index a7d2463..b13e79b 100644
 --- a/robodojo_runtime/bridge.py
 +++ b/robodojo_runtime/bridge.py
 @@ -14,9 +14,9 @@
@@ -998,7 +1030,7 @@ index a7d2463..4a2a119 100644
              try:
                  result = getattr(native, method)(*args)
                  connection.send((True, result))
-@@ -511,22 +577,25 @@ def _worker(connection, task_config: dict) -> None:
+@@ -511,12 +577,18 @@ def _worker(connection, task_config: dict) -> None:
          connection.send((False, traceback.format_exc()))
      finally:
          if native is not None:
@@ -1010,56 +1042,32 @@ index a7d2463..4a2a119 100644
  class _RemoteEnv:
 -    def __init__(self, task_config: dict):
 +    def __init__(self, task_config: dict, *, n_envs: int | None = None):
++        self._shared_worker = None
++        if n_envs is not None:
++            from robodojo_runtime.worker_lifecycle import SharedWorker
++
++            self._shared_worker = SharedWorker(_worker, task_config, n_envs)
++            return
          context = multiprocessing.get_context("spawn")
          self.connection, child = context.Pipe()
--        self.process = context.Process(target=_worker, args=(child, task_config))
-+        self.shared = n_envs is not None
-+        self.process = context.Process(target=_worker, args=(child, task_config, n_envs))
-         self.process.start()
-         child.close()
-         try:
-+            if self.shared and not self.connection.poll(600):
-+                raise TimeoutError("Timed out starting the RoboDojo shared world")
-             self._receive()
-         except BaseException:
-             self.connection.close()
--            self.process.join()
-+            self._join(check_exit=False)
-             raise
+         self.process = context.Process(target=_worker, args=(child, task_config))
+@@ -536,10 +608,15 @@ class _RemoteEnv:
+         return result
  
-     def _receive(self):
-@@ -541,22 +610,47 @@ class _RemoteEnv:
+     def call(self, method: str, *args):
++        if self._shared_worker is not None:
++            return self._shared_worker.call(method, *args)
+         self.connection.send((method, args))
+         return self._receive()
  
      def close(self, clear_cache: bool):
-         try:
--            self.call("close", clear_cache)
-+            if self.shared:
-+                self.connection.send(("close", (clear_cache,)))
-+                if not self.connection.poll(15):
-+                    raise TimeoutError("Timed out closing the RoboDojo shared world")
-+                self._receive()
-+            else:
-+                self.call("close", clear_cache)
-         finally:
-             self.connection.close()
-+            self._join()
-+
-+    def _join(self, *, check_exit=True):
-+        if not self.shared:
-+            self.process.join()
++        if self._shared_worker is not None:
++            self._shared_worker.close(clear_cache)
 +            return
-+        self.process.join(timeout=15)
-+        if self.process.is_alive():
-+            logger.warning("Terminating RoboDojo shared worker %s after teardown timeout", self.process.pid)
-+            self.process.terminate()
-+            self.process.join(timeout=2)
-+        if self.process.is_alive():
-+            self.process.kill()
-             self.process.join()
-+        exitcode = self.process.exitcode
-+        self.process.close()
-+        if check_exit and exitcode:
-+            raise RuntimeError(f"RoboDojo shared worker exited with code {exitcode}")
+         try:
+             self.call("close", clear_cache)
+         finally:
+@@ -548,15 +625,18 @@ class _RemoteEnv:
  
  
  class VectorEnv:
@@ -1068,7 +1076,8 @@ index a7d2463..4a2a119 100644
  
      task_config accepts task_name, env_cfg_type, source_root, save_dir,
 -    cuda_device, headless, random, max_episode_steps, and action_dims.
-+    cuda_device, headless, random, max_episode_steps, action_dims and shared_world.
++    cuda_device, headless, random, max_episode_steps, action_dims, shared_world
++    and shared_world_timeouts.
      Vector actions and state use left arm, right arm, left gripper, right
      gripper ordering; action_dims defaults to (6, 6, 1, 1) for ARX-X5.
      Dictionary chunks have those four joint keys, each shaped (N, H, width).
@@ -1079,7 +1088,7 @@ index a7d2463..4a2a119 100644
      def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
          if n_envs <= 0 or len(env_seeds) != n_envs:
              raise ValueError("n_envs must be positive with one seed per slot")
-@@ -565,6 +659,13 @@ class VectorEnv:
+@@ -565,6 +645,13 @@ class VectorEnv:
          self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
          self._closed = False
          self.envs = []
@@ -1093,7 +1102,7 @@ index a7d2463..4a2a119 100644
          try:
              for index in range(n_envs):
                  config = dict(task_config)
-@@ -595,12 +696,19 @@ class VectorEnv:
+@@ -595,12 +682,19 @@ class VectorEnv:
          )
          if len(set(indices)) != len(indices) or any(i < 0 or i >= self.n_envs for i in indices):
              raise IndexError("invalid or duplicate environment index")
@@ -1113,7 +1122,7 @@ index a7d2463..4a2a119 100644
          return [self._call(i, "get_obs") for i in range(self.n_envs)]
  
      def step(self, actions) -> tuple:
-@@ -621,7 +729,11 @@ class VectorEnv:
+@@ -621,7 +715,11 @@ class VectorEnv:
              raise ValueError("actions must have shape (N, positive H, sum(action_dims))")
          if not np.isfinite(actions).all():
              raise ValueError("actions must be finite")
@@ -1126,7 +1135,7 @@ index a7d2463..4a2a119 100644
          obs, rewards, terminated, truncated, infos = zip(*results)
          return (
              list(obs),
-@@ -633,15 +745,21 @@ class VectorEnv:
+@@ -633,10 +731,15 @@ class VectorEnv:
  
      def check_seeds(self, seeds: list[int]) -> list[bool]:
          """Validate seeds against the native layout inventory."""
@@ -1136,19 +1145,12 @@ index a7d2463..4a2a119 100644
  
      def close(self, clear_cache: bool = True) -> None:
          """Close every owned slot even if one slot reports a cleanup error."""
-         if self._closed:
-             return
--        if self.n_envs == 1 and threading.current_thread() is not threading.main_thread():
-+        owns_app = self.n_envs == 1 and self._shared is None
-+        if owns_app and threading.current_thread() is not threading.main_thread():
-             raise RuntimeError("Isaac teardown must run on the main thread")
-         self._closed = True
 +        if self._shared is not None:
 +            self._shared.close(clear_cache)
 +            return
-         errors = []
-         for env in self.envs:
-             try:
+         if self._closed:
+             return
+         if self.n_envs == 1 and threading.current_thread() is not threading.main_thread():
 diff --git a/robodojo_runtime/gpu_binding.py b/robodojo_runtime/gpu_binding.py
 new file mode 100644
 index 0000000..badf06e
@@ -1405,17 +1407,18 @@ index 0000000..badf06e
 +    print(json.dumps(vars(_cuda_device())))
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..e4ee382
+index 0000000..d70039d
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
-@@ -0,0 +1,417 @@
+@@ -0,0 +1,437 @@
 +"""One Isaac scene with independent RoboDojo episode boundaries."""
 +
 +from copy import deepcopy
-+import logging
 +import multiprocessing
 +import random
++import socket
 +import threading
++import time
 +import traceback
 +
 +import numpy as np
@@ -1427,11 +1430,19 @@ index 0000000..e4ee382
 +    _reset_layouts,
 +    _training_observation,
 +)
++from robodojo_runtime.worker_lifecycle import (
++    FramedSocket,
++    finish_candidate,
++    open_pidfd,
++    shared_timeouts,
++)
 +
-+logger = logging.getLogger(__name__)
-+_CANDIDATE_TIMEOUT = 600
 +_FIXTURE_KEYS = ("Geometry", "Room", "Table", "Ground", "Background")
 +_BOTTLE_MODELS = {0, 2, 5, 22, 25, 41, 50, 55, 59, 60}
++
++
++class _CandidateCleanupError(RuntimeError):
++    pass
 +
 +
 +def _as_numpy(value):
@@ -1518,39 +1529,46 @@ index 0000000..e4ee382
 +            native.close(False)
 +
 +
++def _start_candidate(sock, worker):
++    with sock:
++        connection = FramedSocket(sock)
++        try:
++            args = connection.recv()
++        except EOFError:
++            return
++        worker(connection, *args)
++
++
 +def _prepare_candidate(config, layouts, seeds, gpu):
 +    """Settle the requested episodes in a disposable stage before touching peers."""
++    deadline = time.monotonic() + shared_timeouts(config)["candidate"]
 +    context = multiprocessing.get_context("spawn")
-+    parent, child = context.Pipe(duplex=False)
-+    process = context.Process(target=_candidate_worker, args=(child, config, layouts, seeds, gpu))
-+    try:
++    parent, child = socket.socketpair()
++    with parent, child:
++        process = context.Process(target=_start_candidate, args=(child, _candidate_worker))
 +        process.start()
-+    except BaseException:
-+        parent.close()
 +        child.close()
-+        raise
-+    child.close()
-+    try:
-+        if not parent.poll(_CANDIDATE_TIMEOUT):
-+            raise TimeoutError("Timed out preparing RoboDojo reset candidate")
++        received = False
++        pidfd = None
 +        try:
-+            ok, result = parent.recv()
-+        except EOFError as error:
++            pidfd = open_pidfd(process.pid)
++            connection = FramedSocket(parent)
++            connection.send((config, layouts, seeds, gpu), deadline)
++            ok, result = connection.recv(deadline)
++            received = True
++            if not ok:
++                raise RuntimeError(result)
++            return result
++        except TimeoutError as error:
++            raise TimeoutError("Timed out preparing RoboDojo reset candidate") from error
++        except (EOFError, OSError) as error:
 +            raise RuntimeError("RoboDojo reset candidate exited without a snapshot") from error
-+        if not ok:
-+            raise RuntimeError(result)
-+        return result
-+    finally:
-+        parent.close()
-+        process.join(timeout=5)
-+        if process.is_alive():
-+            logger.warning("Reset candidate Isaac teardown timed out, terminating worker %s", process.pid)
-+            process.terminate()
-+            process.join(timeout=2)
-+        if process.is_alive():
-+            process.kill()
-+            process.join()
-+        process.close()
++        finally:
++            parent.close()
++            try:
++                finish_candidate(process, pidfd, received=received)
++            except Exception as error:
++                raise _CandidateCleanupError("Could not reap RoboDojo reset candidate") from error
 +
 +
 +def _restore_state(env, lane, state):
@@ -1699,7 +1717,11 @@ index 0000000..e4ee382
 +                raise
 +            self._usable = True
 +        else:
-+            states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
++            try:
++                states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
++            except _CandidateCleanupError:
++                self._usable = False
++                raise
 +            self._usable = False
 +            self._apply_reset(lanes, layouts, seeds, states)
 +            self._usable = True
@@ -1826,6 +1848,438 @@ index 0000000..e4ee382
 +             {"success": self._terminated[i], "executed_steps": executed[i]})
 +            for i in range(env.num_envs)
 +        ]
+diff --git a/robodojo_runtime/worker_lifecycle.py b/robodojo_runtime/worker_lifecycle.py
+new file mode 100644
+index 0000000..6992202
+--- /dev/null
++++ b/robodojo_runtime/worker_lifecycle.py
+@@ -0,0 +1,426 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Bounded IPC and Linux process ownership for a shared RoboDojo world."""
++
++import ctypes
++import logging
++import math
++import multiprocessing
++import os
++import platform
++import signal
++import socket
++import struct
++import threading
++import time
++from collections.abc import Mapping
++from contextlib import suppress
++from multiprocessing.connection import wait
++from multiprocessing.reduction import ForkingPickler
++from multiprocessing.util import Finalize
++
++
++_DEFAULT_TIMEOUTS = {"startup": 600, "call": 120, "reset": 900, "candidate": 600, "close": 15}
++_CANDIDATE_CLOSE = 5
++_TERMINATE_GRACE = 2
++_KILL_GRACE = 3
++_SUPERVISOR_GRACE = _TERMINATE_GRACE + _KILL_GRACE + 2
++_FRAME_SIZE = struct.Struct("!Q")
++logger = logging.getLogger(__name__)
++
++
++def shared_timeouts(config):
++    overrides = config.get("shared_world_timeouts", {})
++    if not isinstance(overrides, Mapping) or set(overrides) - _DEFAULT_TIMEOUTS.keys():
++        raise ValueError("shared_world_timeouts accepts startup, call, reset, candidate and close")
++    timeouts = dict(_DEFAULT_TIMEOUTS)
++    for name, value in overrides.items():
++        if (
++            isinstance(value, bool)
++            or not isinstance(value, (int, float))
++            or not math.isfinite(value)
++            or value <= 0
++        ):
++            raise ValueError(f"shared_world_timeouts.{name} must be positive finite seconds")
++        timeouts[name] = value
++    return timeouts
++
++
++def _remaining(deadline):
++    return max(0, deadline - time.monotonic())
++
++
++class FramedSocket:
++    """Use one deadline for every blocking operation in a pickled exchange."""
++
++    def __init__(self, sock):
++        self.socket = sock
++
++    def _set_timeout(self, deadline):
++        timeout = None if deadline is None else _remaining(deadline)
++        if timeout == 0:
++            raise TimeoutError
++        self.socket.settimeout(timeout)
++
++    def send(self, value, deadline=None):
++        payload = ForkingPickler.dumps(value)
++        self._set_timeout(deadline)
++        self.socket.sendall(_FRAME_SIZE.pack(len(payload)))
++        self._set_timeout(deadline)
++        self.socket.sendall(payload)
++
++    def _read(self, view, deadline):
++        while view:
++            self._set_timeout(deadline)
++            size = self.socket.recv_into(view)
++            if not size:
++                raise EOFError
++            view = view[size:]
++
++    def recv(self, deadline=None):
++        header = bytearray(_FRAME_SIZE.size)
++        self._read(memoryview(header), deadline)
++        (size,) = _FRAME_SIZE.unpack(header)
++        payload = bytearray(size)
++        self._read(memoryview(payload), deadline)
++        return ForkingPickler.loads(payload)
++
++    def close(self):
++        self.socket.close()
++
++
++def _set_subreaper():
++    libc = ctypes.CDLL(None, use_errno=True)
++    if libc.prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
++        errno = ctypes.get_errno()
++        raise OSError(errno, os.strerror(errno))
++
++
++def _pidfd_syscall(number, *args):
++    # Python builds with older headers can omit the wrappers. The two shared
++    # GPU binding architectures use the same Linux pidfd syscall numbers.
++    if platform.system() != "Linux" or platform.machine() not in {"x86_64", "aarch64"}:
++        raise RuntimeError("RoboDojo shared workers require Linux pidfd support")
++    libc = ctypes.CDLL(None, use_errno=True)
++    libc.syscall.restype = ctypes.c_long
++    result = libc.syscall(number, *args)
++    if result < 0:
++        errno = ctypes.get_errno()
++        raise OSError(errno, os.strerror(errno))
++    return result
++
++
++def open_pidfd(pid):
++    if hasattr(os, "pidfd_open"):
++        return os.pidfd_open(pid)
++    return _pidfd_syscall(434, pid, 0)
++
++
++def _signal_pidfd(pidfd, sig):
++    with suppress(ProcessLookupError):
++        if hasattr(signal, "pidfd_send_signal"):
++            signal.pidfd_send_signal(pidfd, sig)
++        else:
++            _pidfd_syscall(424, pidfd, sig, None, 0)
++
++
++def _start_live(gate, sock, worker, n_envs):
++    with gate, sock:
++        os.setsid()
++        gate.sendall(b"R")
++        # The supervisor must know it owns the session before any native
++        # initialization or descendant launch. EOF cancels this launch.
++        if gate.recv(1) != b"S":
++            return
++        gate.close()
++        channel = FramedSocket(sock)
++        try:
++            config = channel.recv()
++        except EOFError:
++            return
++        worker(channel, config, n_envs)
++
++
++def _reap(process, pidfd, deadline):
++    if not wait([pidfd], timeout=_remaining(deadline)):
++        raise TimeoutError(f"Could not reap RoboDojo process {process.pid} after SIGKILL")
++    exitcode = process.exitcode  # Reap the direct child through multiprocessing.
++    process.join(0)
++    process.close()
++    return exitcode
++
++
++def _reap_gated_process(process):
++    process.join(_KILL_GRACE)
++    exitcode = process.exitcode
++    if exitcode is None:
++        raise TimeoutError(f"Could not reap gated RoboDojo process {process.pid}")
++    process.close()
++    return exitcode
++
++
++def _signal_group(pgid, sig):
++    try:
++        os.killpg(pgid, sig)
++    except ProcessLookupError:
++        pass
++
++
++def _reap_live_tree(process, pidfd, owns_group, abort):
++    if owns_group:
++        # No Process polling, joining or child launch precedes these signals.
++        # The unreaped session leader pins this PGID even if it already died.
++        if abort and not wait([pidfd], timeout=0):
++            _signal_group(process.pid, signal.SIGTERM)
++            wait([pidfd], timeout=_TERMINATE_GRACE)
++        _signal_group(process.pid, signal.SIGKILL)
++    else:
++        _signal_pidfd(pidfd, signal.SIGKILL)
++    deadline = time.monotonic() + _KILL_GRACE
++    exitcode = _reap(process, pidfd, deadline)
++    # Only the dedicated subreaper runs this wait. Its sole child created the
++    # session so any remaining children are adopted from that live worker.
++    while True:
++        try:
++            pid, _ = os.waitpid(-1, os.WNOHANG)
++        except ChildProcessError:
++            return exitcode
++        if not pid:
++            remaining = _remaining(deadline)
++            if not remaining:
++                raise TimeoutError("Could not reap RoboDojo shared worker descendants")
++            time.sleep(min(0.01, remaining))
++
++
++def _supervise(control, sock, worker, n_envs):
++    process = pidfd = owner_pidfd = None
++    owns_group = False
++    abort = True
++    exitcode = error = None
++    with control, sock:
++        try:
++            owner_pid = multiprocessing.parent_process().pid
++            if os.getppid() != owner_pid:
++                return
++            owner_pidfd = open_pidfd(owner_pid)
++            if os.getppid() != owner_pid:
++                return
++            # Stay available to reap if the caller's own group is shut down.
++            os.setsid()
++            _set_subreaper()
++            # Keep the session leader waitable even if the caller ignores SIGCHLD.
++            signal.signal(signal.SIGCHLD, signal.SIG_DFL)
++            context = multiprocessing.get_context("spawn")
++            gate, child_gate = socket.socketpair()
++            with gate, child_gate:
++                live = context.Process(target=_start_live, args=(child_gate, sock, worker, n_envs))
++                live.start()
++                process = live
++                child_gate.close()
++                sock.close()
++                pidfd = open_pidfd(process.pid)
++                cancellation = {control, owner_pidfd}
++                watch = [*cancellation, pidfd]
++                ready = wait([*watch, gate])
++                if ready == [gate] and gate.recv(1) == b"R":
++                    owns_group = True
++                    gate.sendall(b"S")
++                    abort = not cancellation.isdisjoint(wait(watch))
++        except Exception as failure:
++            error = f"RoboDojo shared worker supervisor failed: {failure}"
++        finally:
++            sock.close()
++            if owner_pidfd is not None:
++                os.close(owner_pidfd)
++            if process is not None:
++                try:
++                    if pidfd is None:  # Native startup is still gated.
++                        process.kill()
++                        exitcode = _reap_gated_process(process)
++                    else:
++                        exitcode = _reap_live_tree(process, pidfd, owns_group, abort)
++                except Exception as failure:
++                    error = str(failure)
++                finally:
++                    if pidfd is not None:
++                        os.close(pidfd)
++            try:
++                FramedSocket(control).send((exitcode, error), time.monotonic() + 1)
++            except (EOFError, OSError):
++                pass  # The caller may have exited before the tree was reaped.
++
++
++def finish_candidate(process, pidfd, *, received):
++    """Reap the disposable process before accepting its snapshot or reporting failure."""
++    if pidfd is None:  # Startup input has yet to reach the candidate.
++        _reap_gated_process(process)
++        return
++    try:
++        if not wait([pidfd], timeout=_CANDIDATE_CLOSE if received else 0):
++            if received:
++                logger.warning(
++                    "Terminating RoboDojo reset candidate %s after Kit close timeout", process.pid
++                )
++            _signal_pidfd(pidfd, signal.SIGTERM)
++            if not wait([pidfd], timeout=_TERMINATE_GRACE):
++                _signal_pidfd(pidfd, signal.SIGKILL)
++        _reap(process, pidfd, time.monotonic() + _KILL_GRACE)
++    finally:
++        os.close(pidfd)
++
++
++def _close_owner_sockets(control, rpc):
++    # Finalize runs before multiprocessing waits for non-daemon children.
++    for sock in (control, rpc):
++        with suppress(OSError):
++            sock.shutdown(socket.SHUT_WR)
++        sock.close()
++
++
++class SharedWorker:
++    """Own a shared world's RPC lifecycle and its dedicated process supervisor."""
++
++    def __init__(self, worker, config, n_envs):
++        self._timeouts = shared_timeouts(config)
++        self._state = threading.Lock()
++        self._done = threading.Event()
++        self._busy = self._closed = False
++        caller, live = socket.socketpair()
++        control, supervisor = socket.socketpair()
++        self._rpc = FramedSocket(caller)
++        self._control = control
++        self._process = multiprocessing.get_context("spawn").Process(
++            target=_supervise, args=(supervisor, live, worker, n_envs)
++        )
++        deadline = self._deadline("startup")
++        with live, supervisor:
++            try:
++                self._process.start()
++            except BaseException:
++                caller.close()
++                control.close()
++                raise
++        self._finalizer = Finalize(self, _close_owner_sockets, (control, caller), exitpriority=10)
++        try:
++            self._rpc.send(config, deadline)
++            ok, result = self._rpc.recv(deadline)
++            if not ok:
++                raise RuntimeError(result)
++        except BaseException as error:
++            self._abort(error)
++            if isinstance(error, TimeoutError):
++                raise TimeoutError("Timed out starting the RoboDojo shared world") from error
++            if isinstance(error, (EOFError, OSError)):
++                raise RuntimeError("RoboDojo shared worker exited during startup") from error
++            raise
++
++    def _deadline(self, name):
++        return time.monotonic() + self._timeouts[name]
++
++    def _request(self, method, args, deadline):
++        self._rpc.send((method, args), deadline)
++        return self._rpc.recv(deadline)
++
++    def call(self, method, *args):
++        with self._state:
++            if self._closed:
++                raise RuntimeError("RoboDojo shared world is closed")
++            if self._busy:
++                raise RuntimeError("A RoboDojo shared world call is already in progress")
++            self._busy = True
++        try:
++            deadline = self._deadline("reset" if method == "reset" else "call")
++            ok, result = self._request(method, args, deadline)
++        except BaseException as error:
++            with self._state:
++                closing = self._closed
++                self._closed = True
++            if not closing:
++                self._abort(error)
++            if closing:
++                raise RuntimeError("RoboDojo shared world was closed during the call") from error
++            if isinstance(error, TimeoutError):
++                raise TimeoutError(f"Timed out in RoboDojo shared world {method}") from error
++            if isinstance(error, (EOFError, OSError)):
++                raise RuntimeError(f"RoboDojo shared worker exited during {method}") from error
++            raise
++        else:
++            with self._state:
++                if self._closed:
++                    raise RuntimeError("RoboDojo shared world was closed during the call")
++                self._busy = False
++            if not ok:
++                raise RuntimeError(result)
++            return result
++
++    def close(self, clear_cache):
++        with self._state:
++            closing = self._closed
++            self._closed = True
++            busy = self._busy
++        if closing:
++            if not self._done.wait(2 * self._timeouts["close"] + _SUPERVISOR_GRACE):
++                raise TimeoutError("Timed out waiting for RoboDojo shared world cleanup")
++            return
++        if busy:
++            self._shutdown(force=True)
++            return
++        try:
++            ok, result = self._request("close", (clear_cache,), self._deadline("close"))
++            if not ok:
++                raise RuntimeError(result)
++            if not wait([self._process.sentinel], timeout=self._timeouts["close"]):
++                raise TimeoutError("RoboDojo shared worker did not exit after close acknowledgement")
++        except BaseException as error:
++            self._abort(error)
++            if isinstance(error, TimeoutError):
++                raise TimeoutError("Timed out closing the RoboDojo shared world") from error
++            if isinstance(error, (EOFError, OSError)):
++                raise RuntimeError("RoboDojo shared worker exited before acknowledging close") from error
++            raise
++        self._shutdown(force=False)
++
++    def _abort(self, original_error):
++        try:
++            self._shutdown(force=True)
++        except Exception as cleanup_error:
++            original_error.add_note(str(cleanup_error))
++
++    def _shutdown(self, *, force):
++        try:
++            with self._control:
++                if force:
++                    # Wake the supervisor and any thread blocked on this RPC.
++                    with suppress(OSError):
++                        self._control.shutdown(socket.SHUT_WR)
++                    with suppress(OSError):
++                        self._rpc.socket.shutdown(socket.SHUT_RDWR)
++                self._process.join(_SUPERVISOR_GRACE if force else 0)
++                if self._process.exitcode is None:
++                    raise TimeoutError("Timed out reaping the RoboDojo shared worker supervisor")
++                supervisor_exit = self._process.exitcode
++                self._process.close()
++                if supervisor_exit:
++                    raise RuntimeError(f"RoboDojo shared worker supervisor exited with code {supervisor_exit}")
++                status = FramedSocket(self._control)
++                exitcode, error = status.recv(time.monotonic() + 1)
++                if error:
++                    raise RuntimeError(error)
++                if not force and exitcode:
++                    raise RuntimeError(f"RoboDojo shared worker exited with code {exitcode}")
++        finally:
++            self._finalizer.cancel()
++            self._rpc.close()
++            self._done.set()
 diff --git a/tests/test_cleanup.py b/tests/test_cleanup.py
 index 8b3cb7f..db91d15 100644
 --- a/tests/test_cleanup.py
@@ -2396,10 +2850,10 @@ index 0000000..d8cf5d3
 +    assert scene.layout_manager.get_layout_records(3, "Rigid") == records
 diff --git a/tests/test_shared_world.py b/tests/test_shared_world.py
 new file mode 100644
-index 0000000..b74eff9
+index 0000000..86b2f13
 --- /dev/null
 +++ b/tests/test_shared_world.py
-@@ -0,0 +1,420 @@
+@@ -0,0 +1,423 @@
 +import multiprocessing
 +import threading
 +from types import SimpleNamespace
@@ -2415,6 +2869,7 @@ index 0000000..b74eff9
 +
 +    class Scene:
 +        def __init__(self, config, *, n_envs):
++            self.closed = False
 +            events.append(("construct", config["shared_world"], n_envs))
 +
 +        def call(self, method, *args):
@@ -2434,7 +2889,9 @@ index 0000000..b74eff9
 +            return [seed < 2 for seed in seeds]
 +
 +        def close(self, clear_cache):
-+            events.append(("close", clear_cache))
++            if not self.closed:
++                self.closed = True
++                events.append(("close", clear_cache))
 +
 +    monkeypatch.setattr(bridge, "_RemoteEnv", Scene)
 +    env = bridge.VectorEnv({"shared_world": True}, 4, [0, 1, 2, 3])
@@ -2820,3 +3277,538 @@ index 0000000..b74eff9
 +    monkeypatch.setattr(cold_world, "_apply_reset", apply_candidate)
 +    cold_world.reset([1, 0], [3, 0])
 +    assert cold_world._initialized == [True, True]
+diff --git a/tests/test_worker_lifecycle.py b/tests/test_worker_lifecycle.py
+new file mode 100644
+index 0000000..88cd992
+--- /dev/null
++++ b/tests/test_worker_lifecycle.py
+@@ -0,0 +1,529 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     http://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++"""Exercise the shared worker and candidate lifecycle without Isaac or CUDA."""
++
++import ctypes
++import multiprocessing
++import os
++import signal
++import struct
++import sys
++import threading
++import time
++from pathlib import Path
++from queue import Queue
++from types import SimpleNamespace
++from typing import NamedTuple
++
++import numpy as np
++import pytest
++
++from robodojo_runtime import bridge, shared_world
++from robodojo_runtime.worker_lifecycle import open_pidfd
++
++pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process ownership")
++
++_WORKER = bridge._worker
++_CANDIDATE_WORKER = shared_world._candidate_worker
++_HANGING_SEED = 13
++_CLEANUP_ALLOWANCE = 6
++_UNCLOSED_WORLD = None
++
++
++class _ProcessIdentity(NamedTuple):
++    pid: int
++    start_time: int
++    parent: int
++    group: int
++
++
++def _process_identity(pid):
++    try:
++        stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
++    except FileNotFoundError:
++        return None
++    return _ProcessIdentity(pid, int(stat[19]), int(stat[1]), int(stat[2]))
++
++
++def _record_process(path, pid, *, parent=None):
++    identity = _process_identity(pid)
++    if parent is not None:
++        assert identity.parent == parent, f"Unexpected parent for process {pid}"
++    pending = path.with_suffix(".tmp")
++    pending.write_text(" ".join(map(str, identity)))
++    pending.replace(path)
++
++
++def _read_process(path):
++    return _ProcessIdentity(*map(int, path.read_text().split()))
++
++
++def _still_present(identity):
++    current = _process_identity(identity.pid)
++    return current is not None and current.start_time == identity.start_time
++
++
++def _assert_reaped(identity):
++    assert not _still_present(identity), f"Process {identity.pid} was not reaped"
++
++
++def _wait_for_file(path):
++    deadline = time.monotonic() + 5
++    while not path.exists() and time.monotonic() < deadline:
++        time.sleep(0.01)
++    assert path.exists(), f"Process did not create {path.name}"
++
++
++def _block():
++    while True:
++        signal.pause()
++
++
++def _sentinel(ready, signaled):
++    signal.signal(signal.SIGTERM, lambda *_: signaled.touch())
++    ready.touch()
++    _block()
++
++
++def _layout(_seed):
++    return {
++        "Rigid": {
++            "bottle": [
++                {"label": f"bottle{i}", "category_idx": model}
++                for i, model in enumerate((0, 2, 5, 22))
++            ]
++        },
++        "Geometry": {},
++        "Room": {},
++        "Table": {"static": True},
++        "Ground": {},
++        "Background": {},
++    }
++
++
++class _CpuWorld(shared_world.SharedWorld):
++    def __init__(self, config, n_envs, *, fast_shutdown):
++        assert fast_shutdown
++        self.directory = Path(config["test_directory"])
++        self.hang = config.get("test_hang")
++        _record_process(self.directory / "live.pid", os.getpid())
++        _record_process(
++            self.directory / "supervisor.pid", os.getppid(), parent=config["test_owner_pid"]
++        )
++        if self.hang == "startup":
++            _block()
++        if self.hang == "close_during_reset":
++            def record_termination(*_):
++                (self.directory / "live-terminating").touch()
++
++            signal.signal(signal.SIGTERM, record_termination)
++
++        self.task_config = config
++        self.random = self._closed = False
++        self._usable = True
++        self._fixtures = self._gpu = None
++        self._initialized = [True] * n_envs
++        self._terminated = [False] * n_envs
++        self._truncated = [False] * n_envs
++        self._last_obs = [None] * n_envs
++        self.observations = [0] * n_envs
++        self.env = SimpleNamespace(
++            sim=object(),
++            num_envs=n_envs,
++            seed_manager=SimpleNamespace(get_seed_scene_info=_layout),
++            scene_manager=SimpleNamespace(validate_shared_rigid_layouts=lambda *_: None),
++        )
++
++    def reset(self, lanes, seeds):
++        if self.hang == "live_exits":
++            def exit_after_candidate_starts():
++                _wait_for_file(self.directory / f"candidate-{seeds[0]}.pid")
++                os._exit(29)
++
++            threading.Thread(target=exit_after_candidate_starts, daemon=True).start()
++        super().reset(lanes, seeds)
++
++    def _apply_reset(self, lanes, layouts, seeds, states):
++        for lane, seed, (state, instruction) in zip(lanes, seeds, states, strict=True):
++            assert state == seed and instruction == f"Test seed {seed}."
++            self.observations[lane] = seed
++
++    def get_obs(self):
++        if self.hang == "call":
++            (self.directory / "call-started").touch()
++            _block()
++        return self.observations
++
++    def close(self, clear_cache):
++        if self.hang == "close":
++            (self.directory / "close-started").touch()
++            _block()
++
++
++class _CpuCandidate:
++    def __init__(self, config, *, n_envs, fast_shutdown, gpu):
++        assert fast_shutdown
++        self.env = SimpleNamespace(config=config, obs_manager=SimpleNamespace())
++
++    def close(self, clear_cache):
++        pass
++
++
++def _settle_candidate(env, layouts, seeds):
++    seed = seeds[0]
++    directory = Path(env.config["test_directory"])
++    hanging = seed == env.config.get("test_hang_candidate")
++    if hanging:
++        signal.signal(signal.SIGTERM, signal.SIG_IGN)
++    _record_process(directory / f"candidate-{seed}.pid", os.getpid())
++    if hanging:
++        _block()
++    time.sleep(env.config.get("test_candidate_delay", 0))
++    env.seeds = seeds
++    env.obs_manager.instruction = [f"Test seed {seed}." for seed in seeds]
++
++
++def _cpu_candidate_worker(connection, config, layouts, seeds, gpu):
++    shared_world.NativeEnv = _CpuCandidate
++    shared_world._reset_validated = _settle_candidate
++    shared_world._export_state = lambda env, lane: env.seeds[lane]
++    _CANDIDATE_WORKER(connection, config, layouts, seeds, gpu)
++
++
++def _cpu_worker(connection, config, n_envs):
++    shared_world.SharedWorld = _CpuWorld
++    shared_world._candidate_worker = _cpu_candidate_worker
++    mode = config.get("test_hang")
++    if mode == "partial_reply":
++        send = connection.send
++
++        def send_partial_reply(message):
++            if message == (True, None):
++                send(message)
++                return
++            # Emulate a worker stalling mid-send on a larger framed message.
++            connection.socket.sendall(struct.pack("!Q", 32768) + b"partial")
++            (Path(config["test_directory"]) / "call-started").touch()
++            _block()
++
++        connection.send = send_partial_reply
++    elif mode == "blocked_request":
++        def block_reads():
++            (Path(config["test_directory"]) / "call-started").touch()
++            _block()
++
++        connection.recv = block_reads
++    elif mode == "close_before_ack":
++        receive = connection.recv
++
++        def stall_close():
++            message = receive()
++            if message[0] == "close":
++                (Path(config["test_directory"]) / "close-started").touch()
++                _block()
++            return message
++
++        connection.recv = stall_close
++    _WORKER(connection, config, n_envs)
++
++
++def _config(directory, **options):
++    timeouts = {"startup": 4, "call": 0.4, "reset": 5, "candidate": 4, "close": 1}
++    timeouts.update(options.pop("timeouts", {}))
++    return {
++        "shared_world": True,
++        "shared_world_timeouts": timeouts,
++        "test_directory": str(directory),
++        "test_owner_pid": os.getpid(),
++        **options,
++    }
++
++
++def _create(config):
++    return bridge.VectorEnv(config, 2, [0, 0])
++
++
++def _assert_bounded(start, config, operation):
++    limit = config["shared_world_timeouts"][operation] + _CLEANUP_ALLOWANCE
++    assert time.monotonic() - start < limit, f"{operation} exceeded {limit} seconds"
++
++
++def _startup_timeout(directory):
++    config = _config(directory, test_hang="startup", timeouts={"startup": 2})
++    start = time.monotonic()
++    with pytest.raises(TimeoutError):
++        _create(config)
++    _assert_bounded(start, config, "startup")
++    _assert_reaped(_read_process(directory / "live.pid"))
++
++
++def _call_timeout(directory, hang="call"):
++    config = _config(directory, test_hang=hang)
++    env = _create(config)
++    try:
++        live = _read_process(directory / "live.pid")
++        start = time.monotonic()
++        with pytest.raises(TimeoutError):
++            if hang == "blocked_request":
++                env.step(np.zeros((2, 32768, 14), dtype=np.float32))
++            else:
++                env.get_obs()
++        _assert_bounded(start, config, "call")
++        assert (directory / "call-started").is_file()
++        _assert_reaped(live)
++        with pytest.raises(RuntimeError, match="closed"):
++            env.get_obs()
++    finally:
++        env.close(False)
++        env.close(False)
++
++
++def _slow_reset(directory):
++    config = _config(directory, test_candidate_delay=0.6)
++    env = _create(config)
++    try:
++        start = time.monotonic()
++        env.reset(env_idx=[1], env_seeds=[0, 7])
++        assert config["shared_world_timeouts"]["call"] < time.monotonic() - start
++        assert env.env_seeds == [0, 7]
++        assert env.get_obs() == [0, 7]
++        _assert_reaped(_read_process(directory / "candidate-7.pid"))
++    finally:
++        env.close(False)
++    _assert_reaped(_read_process(directory / "live.pid"))
++
++
++def _candidate_timeout(directory):
++    config = _config(
++        directory, test_hang_candidate=_HANGING_SEED, timeouts={"candidate": 1.5, "reset": 12}
++    )
++    env = _create(config)
++    try:
++        start = time.monotonic()
++        with pytest.raises(RuntimeError, match="Timed out preparing RoboDojo reset candidate"):
++            env.reset(env_idx=[1], env_seeds=[0, _HANGING_SEED])
++        _assert_bounded(start, config, "candidate")
++        _assert_reaped(_read_process(directory / f"candidate-{_HANGING_SEED}.pid"))
++        assert env.env_seeds == [0, 0]
++        assert env.get_obs() == [0, 0]
++        env.reset(env_idx=[1], env_seeds=[0, 8])
++        assert env.get_obs() == [0, 8]
++    finally:
++        env.close(False)
++
++
++def _reset_timeout(directory):
++    config = _config(
++        directory, test_hang_candidate=_HANGING_SEED, timeouts={"reset": 2, "candidate": 20}
++    )
++    ready = directory / "peer-ready"
++    signaled = directory / "peer-signaled"
++    # A process in the caller's session outside the supervisor's worker tree.
++    sentinel = multiprocessing.get_context("spawn").Process(
++        target=_sentinel, args=(ready, signaled)
++    )
++    sentinel.start()
++    try:
++        _record_process(directory / "peer.pid", sentinel.pid)
++        _wait_for_file(ready)
++        env = _create(config)
++        try:
++            live = _read_process(directory / "live.pid")
++            start = time.monotonic()
++            with pytest.raises(TimeoutError):
++                env.reset(env_idx=[1], env_seeds=[0, _HANGING_SEED])
++            _assert_bounded(start, config, "reset")
++            candidate = _read_process(directory / f"candidate-{_HANGING_SEED}.pid")
++            assert candidate.parent == live.pid
++            assert candidate.group == live.group == live.pid
++            _assert_reaped(candidate)
++            _assert_reaped(live)
++            assert env.env_seeds == [0, 0]
++            assert sentinel.is_alive()
++            assert not signaled.exists()
++        finally:
++            env.close(False)
++    finally:
++        sentinel.kill()
++        sentinel.join(2)
++        sentinel.close()
++
++
++def _unexpected_live_exit(directory):
++    config = _config(directory, test_hang="live_exits", test_hang_candidate=_HANGING_SEED)
++    env = _create(config)
++    try:
++        live = _read_process(directory / "live.pid")
++        start = time.monotonic()
++        with pytest.raises(RuntimeError, match="exited during reset"):
++            env.reset(env_idx=[1], env_seeds=[0, _HANGING_SEED])
++        _assert_bounded(start, config, "reset")
++        candidate = _read_process(directory / f"candidate-{_HANGING_SEED}.pid")
++        assert candidate.parent == live.pid
++        _assert_reaped(candidate)
++        _assert_reaped(live)
++        assert env.env_seeds == [0, 0]
++    finally:
++        env.close(False)
++
++
++def _owner_exits(directory):
++    global _UNCLOSED_WORLD
++    _UNCLOSED_WORLD = _create(_config(directory))
++    assert _UNCLOSED_WORLD.get_obs() == [0, 0]
++
++
++def _close_timeout(directory, hang="close"):
++    config = _config(directory, test_hang=hang)
++    env = _create(config)
++    try:
++        live = _read_process(directory / "live.pid")
++        start = time.monotonic()
++        with pytest.raises(TimeoutError):
++            env.close(False)
++        _assert_bounded(start, config, "close")
++        assert (directory / "close-started").is_file()
++        _assert_reaped(live)
++    finally:
++        env.close(False)
++
++
++def _close_during_reset(directory):
++    config = _config(
++        directory,
++        test_hang="close_during_reset",
++        test_hang_candidate=_HANGING_SEED,
++        timeouts={"reset": 20, "candidate": 20},
++    )
++    env = _create(config)
++    reset_result = Queue()
++    close_result = Queue()
++
++    def reset():
++        try:
++            env.reset(env_idx=[1], env_seeds=[0, _HANGING_SEED])
++        except Exception as error:
++            reset_result.put(error)
++        else:
++            reset_result.put(None)
++
++    reset_thread = threading.Thread(target=reset, daemon=True)
++    reset_thread.start()
++    close_thread = None
++    try:
++        live = _read_process(directory / "live.pid")
++        supervisor = _read_process(directory / "supervisor.pid")
++        marker = directory / f"candidate-{_HANGING_SEED}.pid"
++        _wait_for_file(marker)
++        candidate = _read_process(marker)
++
++        def close_and_check_reaped():
++            start = time.monotonic()
++            env.close(False)
++            _assert_bounded(start, config, "close")
++            for process in (candidate, live, supervisor):
++                _assert_reaped(process)
++
++        def close_in_thread():
++            try:
++                close_and_check_reaped()
++            except Exception as error:
++                close_result.put(error)
++            else:
++                close_result.put(None)
++
++        close_thread = threading.Thread(target=close_in_thread, daemon=True)
++        close_thread.start()
++        _wait_for_file(directory / "live-terminating")
++        assert _still_present(live)
++        close_and_check_reaped()
++        close_error = close_result.get(timeout=2)
++        assert close_error is None, repr(close_error)
++        error = reset_result.get(timeout=2)
++        assert isinstance(error, RuntimeError) and "closed" in str(error), repr(error)
++        assert env.env_seeds == [0, 0]
++    finally:
++        env.close(False)
++        reset_thread.join(2)
++        if close_thread is not None:
++            close_thread.join(2)
++
++
++def _exercise(scenario, directory, args):
++    # Isolate the caller and sentinel from pytest if a regression signals the wrong group.
++    os.setsid()
++    os.environ["OPENBLAS_NUM_THREADS"] = "1"
++    bridge._worker = _cpu_worker
++    scenario(directory, *args)
++
++
++def _cleanup_failed_scenario(directory):
++    # Use a pidfd so test cleanup cannot target a process that reused an owned PID.
++    for path in directory.glob("*.pid"):
++        identity = _read_process(path)
++        try:
++            fd = open_pidfd(identity.pid)
++        except ProcessLookupError:
++            continue
++        try:
++            if _still_present(identity):
++                if hasattr(signal, "pidfd_send_signal"):
++                    signal.pidfd_send_signal(fd, signal.SIGKILL)
++                elif os.uname().machine in {"x86_64", "aarch64"}:
++                    libc = ctypes.CDLL(None, use_errno=True)
++                    libc.syscall(424, fd, signal.SIGKILL, None, 0)  # pidfd_send_signal
++        except ProcessLookupError:
++            pass
++        finally:
++            os.close(fd)
++
++
++@pytest.mark.parametrize(
++    ("scenario", "args"),
++    [
++        pytest.param(_startup_timeout, (), id="startup-timeout"),
++        pytest.param(_call_timeout, (), id="call-timeout"),
++        pytest.param(_call_timeout, ("partial_reply",), id="partial-reply-timeout"),
++        pytest.param(_call_timeout, ("blocked_request",), id="blocked-request-timeout"),
++        pytest.param(_slow_reset, (), id="slow-reset"),
++        pytest.param(_candidate_timeout, (), id="candidate-timeout"),
++        pytest.param(_reset_timeout, (), id="reset-timeout"),
++        pytest.param(_unexpected_live_exit, (), id="live-exits-with-active-candidate"),
++        pytest.param(_owner_exits, (), id="owner-exits-without-close"),
++        pytest.param(_close_timeout, ("close_before_ack",), id="close-timeout-before-ack"),
++        pytest.param(_close_timeout, (), id="close-timeout-after-ack"),
++        pytest.param(_close_during_reset, (), id="close-during-reset"),
++    ],
++)
++def test_shared_worker_lifecycle(tmp_path, scenario, args):
++    context = multiprocessing.get_context("spawn")
++    process = context.Process(target=_exercise, args=(scenario, tmp_path, args))
++    process.start()
++    complete = False
++    try:
++        process.join(18)
++        assert process.exitcode is not None, "Lifecycle call exceeded the test watchdog"
++        assert process.exitcode == 0, f"Lifecycle scenario exited with code {process.exitcode}"
++        for path in tmp_path.glob("*.pid"):
++            _assert_reaped(_read_process(path))
++        complete = True
++    finally:
++        if not complete:
++            _cleanup_failed_scenario(tmp_path)
++            process.join(0.5)
++        if process.is_alive():
++            process.kill()
++            process.join(2)
++        process.close()
