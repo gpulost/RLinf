@@ -75,6 +75,55 @@ index 2d2f2e5..4a14088 100644
 +
  `assets_root()` defaults to the code root, or `ROBODOJO_ASSETS_ROOT` when
  set, and always names the directory **containing** `Assets/`.
+diff --git a/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py b/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
+index 39fbec1..e690eb3 100644
+--- a/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
++++ b/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
+@@ -14,6 +14,29 @@ import omni.replicator.core as rep
+ import torch
+ import warp as wp
+ 
++class CameraNotReady(RuntimeError):
++    """A render product has not produced its first sensor frame yet."""
++
++
++def _validate_annotator_data(data, *, camera, annotator, dtype, expected_size,
++                             tiled=False, tiled_shape=None):
++    size = getattr(data, "size", None)
++    shape = tuple(getattr(data, "shape", ()))
++    if size == 0:
++        raise CameraNotReady(f"Camera {camera}: annotator {annotator} returned an empty buffer")
++    invalid_tiled_shape = tiled and (
++        size != expected_size or
++        (annotator == "rgb" and shape != tuple(tiled_shape))
++    )
++    if size is None or size < expected_size or getattr(data, "dtype", None) != dtype or invalid_tiled_shape:
++        raise ValueError(
++            f"Camera {camera}: annotator {annotator} returned invalid buffer "
++            f"size={size}, shape={shape}, dtype={getattr(data, 'dtype', None)}; "
++            f"expected at least {expected_size} values of dtype {dtype}"
++            + (f" and tiled RGB shape {tuple(tiled_shape)}" if tiled and annotator == "rgb" else "")
++        )
++
++
+ ANNOTATOR_SPEC = {
+     "rgb": {"name": "rgba", "channels": 4, "dtype": wp.uint8},
+     "rgba": {"name": "rgba", "channels": 4, "dtype": wp.uint8},
+@@ -308,6 +331,14 @@ class CameraView(XFormPrim):
+         else:
+             tiled_data: wp.array = data
+             info = {}
++        # Replicator can return an empty CPU Warp array before its first frame.
++        # Never launch a reshape kernel with a null input pointer.
++        _validate_annotator_data(
++            tiled_data, camera=self.prim_paths, annotator=annotator_type,
++            dtype=spec["dtype"],
++            expected_size=self.tiled_resolution[0] * self.tiled_resolution[1] * spec["channels"],
++            tiled=tiled, tiled_shape=(self.tiled_resolution[1], self.tiled_resolution[0], spec["channels"]),
++        )
+         # tiled image
+         if tiled:
+             shape = (*self.tiled_resolution, spec["channels"])
 diff --git a/robodojo_runtime/_source/env/description_manager/desc_manager.py b/robodojo_runtime/_source/env/description_manager/desc_manager.py
 index 8311c14..a800324 100644
 --- a/robodojo_runtime/_source/env/description_manager/desc_manager.py
@@ -1407,10 +1456,10 @@ index 0000000..badf06e
 +    print(json.dumps(vars(_cuda_device())))
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..d70039d
+index 0000000..49a513d
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,448 @@
 +"""One Isaac scene with independent RoboDojo episode boundaries."""
 +
 +from copy import deepcopy
@@ -1438,6 +1487,8 @@ index 0000000..d70039d
 +)
 +
 +_FIXTURE_KEYS = ("Geometry", "Room", "Table", "Ground", "Background")
++_CAMERA_READY_TIMEOUT = 30
++_CAMERA_READY_ATTEMPTS = 20
 +_BOTTLE_MODELS = {0, 2, 5, 22, 25, 41, 50, 55, 59, 60}
 +
 +
@@ -1779,9 +1830,18 @@ index 0000000..d70039d
 +    def _capture(self, lanes):
 +        if not lanes:
 +            return
++        from env.camera_manager.capture.camera_view import CameraNotReady
++
 +        env = self.env
-+        env.render()
-+        raw = env.obs_manager.get_obs(env_idx_list=lanes)
++        deadline = time.monotonic() + _CAMERA_READY_TIMEOUT
++        for attempt in range(_CAMERA_READY_ATTEMPTS):
++            env.render()
++            try:
++                raw = env.obs_manager.get_obs(env_idx_list=lanes)
++                break
++            except CameraNotReady as error:
++                if attempt + 1 == _CAMERA_READY_ATTEMPTS or time.monotonic() >= deadline:
++                    raise RuntimeError(f"Camera was not ready after {attempt + 1} renders: {error}") from error
 +        for lane in lanes:
 +            self._last_obs[lane] = _training_observation(deepcopy(raw[lane]), raw[lane]["instruction"])
 +
@@ -2280,6 +2340,89 @@ index 0000000..6992202
 +            self._finalizer.cancel()
 +            self._rpc.close()
 +            self._done.set()
+diff --git a/tests/test_camera_ready.py b/tests/test_camera_ready.py
+new file mode 100644
+index 0000000..6bf918e
+--- /dev/null
++++ b/tests/test_camera_ready.py
+@@ -0,0 +1,77 @@
++import importlib.util
++from pathlib import Path
++import sys
++from types import ModuleType, SimpleNamespace
++
++import pytest
++import warp as wp
++
++
++@pytest.fixture
++def camera_module(monkeypatch):
++    def module(name):
++        result = ModuleType(name)
++        result.__path__ = []
++        monkeypatch.setitem(sys.modules, name, result)
++        return result
++
++    isaac = module("isaacsim")
++    core = module("isaacsim.core")
++    prims = module("isaacsim.core.prims")
++    prims.XFormPrim = type("XFormPrim", (), {"__del__": lambda self: None})
++    isaac.core, core.prims = core, prims
++    omni = module("omni")
++    replicator = module("omni.replicator")
++    rep_core = module("omni.replicator.core")
++    omni.replicator, replicator.core = replicator, rep_core
++    path = Path(__file__).resolve().parents[1] / "robodojo_runtime/_source/env/camera_manager/capture/camera_view.py"
++    spec = importlib.util.spec_from_file_location("camera_ready_test_module", path)
++    result = importlib.util.module_from_spec(spec)
++    monkeypatch.setitem(sys.modules, spec.name, result)
++    spec.loader.exec_module(result)
++    return result
++
++
++@pytest.mark.parametrize("tiled", [False, True])
++def test_empty_warp_annotator_never_launches_reshape(camera_module, monkeypatch, tiled):
++    view = object.__new__(camera_module.CameraView)
++    view._tiled_render_product = None
++    view.prim_paths = ["/World/envs/env_0/Camera"]
++    view._annotators = {"rgba": SimpleNamespace(get_data=lambda **kwargs: wp.empty(0, dtype=wp.uint8, device="cpu"))}
++    view.tiled_resolution = (4, 3)
++    monkeypatch.setattr(wp, "launch", lambda *args, **kwargs: pytest.fail("empty data reached kernel"))
++    with pytest.raises(camera_module.CameraNotReady, match="Camera.*env_0/Camera.*rgb.*empty"):
++        view.get_data("rgb", tiled=tiled)
++
++
++def test_valid_and_malformed_warp_buffers(camera_module):
++    validate = camera_module._validate_annotator_data
++    good = wp.zeros(48, dtype=wp.uint8, device="cpu")
++    validate(good, camera="cam0", annotator="rgb", dtype=wp.uint8, expected_size=48)
++    with pytest.raises(ValueError, match="cam0.*rgb.*size=48"):
++        validate(good, camera="cam0", annotator="rgb", dtype=wp.float32, expected_size=48)
++    with pytest.raises(ValueError, match="cam0.*rgb.*expected at least 49"):
++        validate(good, camera="cam0", annotator="rgb", dtype=wp.uint8, expected_size=49)
++    with pytest.raises(ValueError, match="cam0.*rgb.*shape"):
++        validate(good, camera="cam0", annotator="rgb", dtype=wp.uint8, expected_size=48,
++                 tiled=True, tiled_shape=(3, 4, 4))
++
++
++@pytest.mark.parametrize("tiled", [False, True])
++def test_ready_warp_annotator_uses_normal_output_path(camera_module, monkeypatch, tiled):
++    view = object.__new__(camera_module.CameraView)
++    view._tiled_render_product = None
++    view.prim_paths = ["/World/envs/env_0/Camera"]
++    view.prims = [object()]
++    view.camera_resolution = (4, 3)
++    view.tiled_resolution = (4, 3)
++    source = wp.zeros((3, 4, 4), dtype=wp.uint8, device="cpu")
++    view._annotators = {"rgba": SimpleNamespace(get_data=lambda **kwargs: source)}
++    launches = []
++    monkeypatch.setattr(wp, "launch", lambda *args, **kwargs: launches.append(kwargs))
++    out, info = view.get_data("rgb", tiled=tiled)
++    assert info == {}
++    assert out.size == (36 if tiled else 48)
++    assert len(launches) == (0 if tiled else 1)
++    if not tiled:
++        assert launches[0]["dim"] == (1, 3, 4)
 diff --git a/tests/test_cleanup.py b/tests/test_cleanup.py
 index 8b3cb7f..db91d15 100644
 --- a/tests/test_cleanup.py
@@ -2850,10 +2993,10 @@ index 0000000..d8cf5d3
 +    assert scene.layout_manager.get_layout_records(3, "Rigid") == records
 diff --git a/tests/test_shared_world.py b/tests/test_shared_world.py
 new file mode 100644
-index 0000000..86b2f13
+index 0000000..a49fc0c
 --- /dev/null
 +++ b/tests/test_shared_world.py
-@@ -0,0 +1,423 @@
+@@ -0,0 +1,469 @@
 +import multiprocessing
 +import threading
 +from types import SimpleNamespace
@@ -3277,6 +3420,52 @@ index 0000000..86b2f13
 +    monkeypatch.setattr(cold_world, "_apply_reset", apply_candidate)
 +    cold_world.reset([1, 0], [3, 0])
 +    assert cold_world._initialized == [True, True]
++
++def test_camera_retry_only_renders_without_advancing_physics(monkeypatch):
++    import sys
++
++    class CameraNotReady(RuntimeError):
++        pass
++
++    monkeypatch.setitem(sys.modules, "env.camera_manager.capture.camera_view",
++                        SimpleNamespace(CameraNotReady=CameraNotReady))
++    monkeypatch.setattr(shared_world, "_training_observation", lambda raw, instruction: raw)
++    sim = SimpleNamespace(physics_tick=37, renders=0)
++
++    def render():
++        sim.renders += 1
++
++    def get_obs(*, env_idx_list):
++        assert sim.physics_tick == 37
++        if sim.renders < 3:
++            raise CameraNotReady("camera A rgb empty")
++        return [{"instruction": "task"}]
++
++    world = object.__new__(shared_world.SharedWorld)
++    world.env = SimpleNamespace(render=render, obs_manager=SimpleNamespace(get_obs=get_obs))
++    world._last_obs = [None]
++    world._capture([0])
++    assert sim.physics_tick == 37
++    assert sim.renders == 3
++    assert world._last_obs == [{"instruction": "task"}]
++
++
++def test_camera_retry_stops_at_deadline(monkeypatch):
++    import sys
++
++    class CameraNotReady(RuntimeError):
++        pass
++
++    monkeypatch.setitem(sys.modules, "env.camera_manager.capture.camera_view",
++                        SimpleNamespace(CameraNotReady=CameraNotReady))
++    clock = iter([0.0, 31.0])
++    monkeypatch.setattr(shared_world.time, "monotonic", lambda: next(clock))
++    def not_ready(**kwargs):
++        raise CameraNotReady("camera A rgb empty")
++    world = object.__new__(shared_world.SharedWorld)
++    world.env = SimpleNamespace(render=lambda: None, obs_manager=SimpleNamespace(get_obs=not_ready))
++    with pytest.raises(RuntimeError, match="not ready after 1 renders.*camera A rgb empty"):
++        world._capture([0])
 diff --git a/tests/test_worker_lifecycle.py b/tests/test_worker_lifecycle.py
 new file mode 100644
 index 0000000..88cd992
