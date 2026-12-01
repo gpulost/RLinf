@@ -19,6 +19,8 @@ robodojo_runtime.bridge.VectorEnv:
 * VectorEnv(task_config: dict, n_envs: int, env_seeds: list[int]) owns simulator
   resources. ROBODOJO_ASSETS_ROOT is set from cfg.assets_path when provided;
   it names the directory containing Assets/, not Assets/ itself.
+  A runtime that supports task_config.shared_world=true advertises
+  VectorEnv.supports_shared_world = True and uses one World for these lanes.
 * reset(env_idx=None, env_seeds=...) resets all or selected slots. Seeds always
   contain n_envs entries, indexed by global slot, even for a partial reset.
 * get_obs() returns n_envs dictionaries with full_image (H, W, 3 uint8),
@@ -29,6 +31,7 @@ robodojo_runtime.bridge.VectorEnv:
   rewards and boolean flags have shape (N,), and infos is N dictionaries with
   matching keys (optional success: bool). Rewards are totals over the chunk.
   The bridge must not auto-reset. Terminal slots stay latched until reset.
+  Shared World bridges report each lane's actual executed_steps in infos.
 * check_seeds(seeds) returns one validity boolean per input seed.
 * close(clear_cache: bool) releases simulator resources.
 
@@ -141,14 +144,22 @@ def _create_curobo_configs(assets_path: str) -> None:
 class RoboDojoProcess:
     """Own a RoboDojo bridge on a synchronous Ray actor's main thread.
 
-    The runtime builds an in-process Isaac application when ``n_envs == 1``,
-    which must be created and torn down on the interpreter's main thread. An
-    EnvWorker is an async Ray actor, so it cannot host the bridge directly.
+    In-process Isaac applications must be created and torn down on the main
+    thread. Each stage has its own actor because EnvWorker is async.
     """
 
     def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
         from robodojo_runtime.bridge import VectorEnv
 
+        if (
+            task_config.get("shared_world", False)
+            and getattr(VectorEnv, "supports_shared_world", False) is not True
+        ):
+            raise RuntimeError(
+                "task_config.shared_world=true requires a RoboDojo runtime with "
+                "VectorEnv.supports_shared_world=True. Install a compatible runtime "
+                "in the env worker's Python environment or set shared_world=false."
+            )
         self.venv = VectorEnv(
             task_config=task_config, n_envs=n_envs, env_seeds=env_seeds
         )
@@ -252,6 +263,11 @@ class RoboDojoEnv(gym.Env):
         self.use_custom_reward = cfg.use_custom_reward
         self.use_fixed_reset_state_ids = cfg.use_fixed_reset_state_ids
         self.task_name = cfg.task_config.task_name
+        shared_world = cfg.task_config.get("shared_world", False)
+        if not isinstance(shared_world, bool):
+            raise ValueError(
+                f"task_config.shared_world must be a boolean, got {shared_world!r}."
+            )
         self.center_crop = cfg.get("center_crop", False)
         self.state_action_order = str(cfg.get("state_action_order", "native")).lower()
         self._state_perm, self._action_perm = state_action_permutations(

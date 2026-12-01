@@ -209,6 +209,12 @@ RoboDojo 支持 Linux x86_64 与 NVIDIA CUDA GPU（暂不支持纯 CPU、macOS �
 
    - **扩展多环境并行**：默认运行单个环境；稳定后可通过 Hydra 覆盖提高并行度，例如 ``env.eval.total_num_envs=4``、``cluster.component_placement.env=0-3`` 与 ``cluster.component_placement.rollout=0-3``。
 
+   - **Shared World（开发中）**。通过 Hydra 设置 ``env.train.task_config.shared_world=true``，可为每个训练 stage 请求一个 World。评估单独设置 ``env.eval.task_config.shared_world=true``。两项默认为 ``false``。当前固定版本的 runtime 未提供 Shared World 支持，RLinf 会拒绝启用。
+
+     如果在 8 张 GPU 上各部署一个 env worker，运行 64 个训练 env，并设置 ``rollout.pipeline_stage_num=2``，每张卡的两个 stage 各有 4 条 lane。Shared World 模式为每个 stage 请求一个 World。如果启用验证，RLinf 会另建一组 stage 环境。
+
+     Shared World runtime 需要保留各 lane 的 action、reward、termination 和实际执行的 action 数。自动 reset 只将已结束的 lane ID 传给 runtime，并保留这些 lane 的最终观测和指标供训练使用。仿真隔离和端到端训练仍待验证。
+
    - **使用 ModelScope 下载**：执行 ``uv pip install "modelscope>=1.40.0"`` 后，使用相同的 ``--repo-type dataset``、``--local-dir`` 与 ``--include`` 参数运行 ``modelscope download``。
 
    - **验证依赖与 CUDA**\ （不启动仿真器）：
@@ -252,6 +258,6 @@ RoboDojo 支持 Linux x86_64 与 NVIDIA CUDA GPU（暂不支持纯 CPU、macOS �
       * - 找不到 ``Assets``、``cam_head`` 或任务布局
         - 检查 ``ROBODOJO_ASSETS_ROOT`` 是否指向 ``Assets/`` 的父目录，并确认四个必需子目录都存在。资产下载不完整时，删除未完成的目录后重新下载。
       * - 启动后显存不足
-        - 先把环境数降为 1，并关闭其他评估或推理进程。RoboDojo 会为每个并行环境启动独立的 Isaac Sim 进程，多环境配置需要根据单环境的实际显存占用调整。
+        - 先把环境数降为 1，并关闭其他评估或推理进程。默认模式下，RoboDojo 会为每个并行环境启动独立的 Isaac Sim 进程。多环境配置需要根据单环境的实际显存占用调整。
       * - 进程结束后显存未释放
         - 在代码中使用 ``try/finally`` 调用 ``env.close()``。RoboDojo 适配器只支持完整关闭和重建，不支持挂起后恢复。
