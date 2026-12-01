@@ -638,6 +638,27 @@ index 8311c14..a800324 100644
 -                desc.append("")
 -        return desc
 +        return [self.get_one_description_for(env_idx) for env_idx in range(self.num_envs)]
+diff --git a/robodojo_runtime/_source/env/environment/isaac/direct_rl_env.py b/robodojo_runtime/_source/env/environment/isaac/direct_rl_env.py
+index 3c13f7a..1c5d865 100644
+--- a/robodojo_runtime/_source/env/environment/isaac/direct_rl_env.py
++++ b/robodojo_runtime/_source/env/environment/isaac/direct_rl_env.py
+@@ -1,7 +1,16 @@
++import isaaclab.envs.direct_rl_env as direct_rl_env
+ from isaaclab.envs.direct_rl_env import DirectRLEnv
+ 
++from robodojo_runtime.headless_viewport import headless_viewport_controller
++
+ 
+ class CustomDirectRLEnv(DirectRLEnv):
++    def __init__(self, *args, **kwargs):
++        # DirectRLEnv treats headless RTX sensors as viewport rendering. The
++        # interactive viewport controller is unrelated to sensor products.
++        with headless_viewport_controller(direct_rl_env):
++            super().__init__(*args, **kwargs)
++
+     def sim_step(self, render: bool = True):
+         is_rendering = self.sim.has_gui() or self.sim.has_rtx_sensors()
+ 
 diff --git a/robodojo_runtime/_source/env/environment/task_env.py b/robodojo_runtime/_source/env/environment/task_env.py
 index 228ddc8..0d5fa60 100644
 --- a/robodojo_runtime/_source/env/environment/task_env.py
@@ -2128,6 +2149,42 @@ index 0000000..badf06e
 +
 +if __name__ == "__main__":
 +    print(json.dumps(vars(_cuda_device())))
+diff --git a/robodojo_runtime/headless_viewport.py b/robodojo_runtime/headless_viewport.py
+new file mode 100644
+index 0000000..122a5c1
+--- /dev/null
++++ b/robodojo_runtime/headless_viewport.py
+@@ -0,0 +1,30 @@
++"""Skip IsaacLab's display-only viewport controller for headless simulations.
++
++RTX sensor render products do not use this controller. IsaacLab nonetheless
++constructs it when RTX sensors enable PARTIAL_RENDERING, and its default camera
++can be absent from the active viewport's stage in a headless Kit process.
++"""
++
++from contextlib import contextmanager
++from threading import RLock
++
++
++_VIEWPORT_CONSTRUCTION_LOCK = RLock()
++
++
++@contextmanager
++def headless_viewport_controller(direct_rl_env_module):
++    """Override only the controller factory while one environment starts."""
++    with _VIEWPORT_CONSTRUCTION_LOCK:
++        original = direct_rl_env_module.ViewportCameraController
++
++        def controller(env, cfg):
++            if not env.sim.has_gui():
++                return None
++            return original(env, cfg)
++
++        direct_rl_env_module.ViewportCameraController = controller
++        try:
++            yield
++        finally:
++            direct_rl_env_module.ViewportCameraController = original
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
 index 0000000..5d6c643
@@ -3820,6 +3877,70 @@ index 0000000..61a31a8
 +        pytest.skip("Landlock is unavailable to this process")
 +    assert run.returncode == 0, run.stderr
 +    denied.write_text("parent still has full access")
+diff --git a/tests/test_headless_viewport.py b/tests/test_headless_viewport.py
+new file mode 100644
+index 0000000..a51e62a
+--- /dev/null
++++ b/tests/test_headless_viewport.py
+@@ -0,0 +1,58 @@
++from types import SimpleNamespace
++
++import pytest
++
++from robodojo_runtime.headless_viewport import headless_viewport_controller
++
++
++def test_headless_skips_display_only_controller_and_restores_factory():
++    calls = []
++    def original(env, cfg):
++        calls.append((env, cfg))
++        raise RuntimeError("missing viewport camera")
++
++    module = SimpleNamespace(ViewportCameraController=original)
++    env = SimpleNamespace(sim=SimpleNamespace(has_gui=lambda: False))
++    with headless_viewport_controller(module):
++        assert module.ViewportCameraController(env, object()) is None
++    assert module.ViewportCameraController is original
++    assert calls == []
++
++
++def test_gui_keeps_controller_and_propagates_errors():
++    expected = RuntimeError("real viewport failure")
++    def original(env, cfg):
++        raise expected
++
++    module = SimpleNamespace(ViewportCameraController=original)
++    env = SimpleNamespace(sim=SimpleNamespace(has_gui=lambda: True))
++    with pytest.raises(RuntimeError, match="real viewport failure") as exc:
++        with headless_viewport_controller(module):
++            module.ViewportCameraController(env, object())
++    assert exc.value is expected
++    assert module.ViewportCameraController is original
++
++
++def test_environment_initialization_error_is_not_hidden():
++    original = object()
++    module = SimpleNamespace(ViewportCameraController=original)
++    with pytest.raises(ValueError, match="sensor error"):
++        with headless_viewport_controller(module):
++            raise ValueError("sensor error")
++    assert module.ViewportCameraController is original
++
++
++def test_gui_keeps_original_return_value():
++    expected = object()
++    env = SimpleNamespace(sim=SimpleNamespace(has_gui=lambda: True))
++    cfg = object()
++    calls = []
++    def original(actual_env, actual_cfg):
++        calls.append((actual_env, actual_cfg))
++        return expected
++
++    module = SimpleNamespace(ViewportCameraController=original)
++    with headless_viewport_controller(module):
++        assert module.ViewportCameraController(env, cfg) is expected
++    assert calls == [(env, cfg)]
++    assert module.ViewportCameraController is original
 diff --git a/tests/test_observation_lane_reset.py b/tests/test_observation_lane_reset.py
 new file mode 100644
 index 0000000..2291dde
