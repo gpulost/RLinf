@@ -396,6 +396,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             of a heterogeneous run.
         """
         normalize_jointly = self.cfg.algorithm.get("adv_norm_scope", "env") == "all"
+        dm05_cot = self._uses_dm05_cot()
+        if dm05_cot and (len(self._rollout_geometry.layout.specs) != 1 or normalize_jointly):
+            raise ValueError("DM05 CoT critic currently requires one environment and per-env normalization")
+        dm05_metrics = {}
         for spec in self._rollout_geometry.layout.specs:
             batch = self.env_batches[spec.name]
             algorithm_cfg = self._env_algorithm_cfgs[spec.name]
@@ -427,7 +431,11 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             ) is not None:
                 kwargs["normalize_advantages"] = normalize_advantages
 
-            batch.update(calculate_adv_and_returns(**kwargs))
+            if dm05_cot:
+                from rlinf.algorithms.dm05_cot_training import prepare
+                dm05_metrics.update(prepare(self, batch))
+            else:
+                batch.update(calculate_adv_and_returns(**kwargs))
             if kwargs["loss_mask"] is not None:
                 batch.update({"loss_mask": kwargs["loss_mask"]})
             if kwargs["loss_mask_sum"] is not None:
@@ -437,6 +445,7 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             self._normalize_advantages_jointly()
 
         rollout_metrics = dict(self._group_success_metrics)
+        rollout_metrics.update(dm05_metrics)
         per_env_stats = [
             (spec, compute_rollout_metric_stats(self.env_batches[spec.name]))
             for spec in self._rollout_geometry.layout.specs
@@ -450,6 +459,28 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             )
         )
         return rollout_metrics
+
+    def save_checkpoint(self, save_path: str, step: int = 0) -> None:
+        super().save_checkpoint(save_path, step)
+        if self._uses_dm05_cot():
+            from pathlib import Path
+            marker = Path(save_path) / f"dm05_cot_warmup_rank{self._rank}.txt"
+            marker.write_text("complete\n" if getattr(self, "_r6_warmed", False) else "pending\n")
+
+    def load_checkpoint(self, load_path: str) -> None:
+        if self._uses_dm05_cot():
+            from pathlib import Path
+            marker = Path(load_path) / f"dm05_cot_warmup_rank{self._rank}.txt"
+            if not marker.is_file() or marker.read_text().strip() not in ("complete", "pending"):
+                raise RuntimeError(f"Missing or invalid DM05 CoT warmup marker: {marker}")
+            warmed = marker.read_text().strip() == "complete"
+        super().load_checkpoint(load_path)
+        if self._uses_dm05_cot():
+            self._r6_warmed = warmed
+
+    def _uses_dm05_cot(self) -> bool:
+        model = self.cfg.actor.model
+        return model.get("model_type") == "dm05_pi05" and model.get("refresh8", {}).get("cot_token_ppo", False)
 
     def _normalize_advantages_jointly(self) -> None:
         """Normalize advantages over the valid steps of every env together.
@@ -999,6 +1030,19 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 global_batch_rows = sum(
                     batch["prev_logprobs"].shape[0] for _, batch in micro_batch_entries
                 )
+                if self._uses_dm05_cot():
+                    from dexbotic.rl.pi05.cot_ppo import valid_token_mask
+                    for _, batch in micro_batch_entries:
+                        ratio = batch.get("loss_mask_ratio")
+                        if ratio is not None and not bool(torch.allclose(ratio, torch.ones_like(ratio))):
+                            raise ValueError("DM05 CoT token loss requires unit trajectory weights")
+                    local_tokens = sum(
+                        int(valid_token_mask(batch["forward_inputs"], batch.get("loss_mask")).sum())
+                        for _, batch in micro_batch_entries
+                    )
+                    token_count = torch.tensor(local_tokens, device=self.device, dtype=torch.float64)
+                    torch.distributed.all_reduce(token_count, op=torch.distributed.ReduceOp.SUM)
+                    self._dm05_cot_global_tokens = float(token_count)
                 self.optimizer.zero_grad()
                 for idx, (env_name, batch) in enumerate(micro_batch_entries):
                     self.train_micro_batch(
@@ -1171,6 +1215,32 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 )
 
         loss, metrics_data = policy_loss(**loss_kwargs)
+        if self._uses_dm05_cot():
+            from dexbotic.rl.pi05.cot_ppo import cot_loss, valid_token_mask
+            from rlinf.algorithms.losses import compute_ppo_critic_loss
+            text_loss, _ = compute_ppo_critic_loss(
+                values=output_dict["text_values"], returns=micro_batch["text_returns"],
+                prev_values=micro_batch["prev_text_values"],
+                value_clip=self.cfg.algorithm.value_clip,
+                huber_delta=self.cfg.algorithm.huber_delta, loss_mask=loss_mask,
+                loss_mask_ratio=loss_mask_ratio,
+            )
+            loss = loss + text_loss
+            metrics_data["critic/text_value_loss"] = float(text_loss.detach())
+            token_mask = valid_token_mask(forward_inputs, loss_mask)
+            if bool((token_mask & ~output_dict["cot_token_mask"]).any()):
+                raise ValueError("Stored CoT policy mask differs from replay grammar")
+            cot_pg, cot_metrics = cot_loss(
+                output_dict["cot_token_logprobs"], forward_inputs["cot_old_logprobs"],
+                token_mask, micro_batch["text_advantages"],
+                clip_low=self.cfg.algorithm.clip_ratio_low,
+                clip_high=self.cfg.algorithm.clip_ratio_high,
+                denominator=self._dm05_cot_global_tokens,
+                scale=self._world_size * global_batch_rows / micro_batch_rows,
+            )
+            if not loss_kwargs["critic_warmup"]:
+                loss = loss + self.cfg.algorithm.get("cot_loss_coef", 1.0) * cot_pg
+            metrics_data.update(cot_metrics)
         entropy_loss = torch.tensor(0.0, device=Worker.torch_platform.current_device())
         if compute_entropy and not loss_kwargs["critic_warmup"]:
             entropy = output_dict.get("entropy", None)
