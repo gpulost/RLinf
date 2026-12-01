@@ -1,0 +1,520 @@
+diff --git a/robodojo_runtime/_source/env/description_manager/desc_manager.py b/robodojo_runtime/_source/env/description_manager/desc_manager.py
+index 8311c14..a800324 100644
+--- a/robodojo_runtime/_source/env/description_manager/desc_manager.py
++++ b/robodojo_runtime/_source/env/description_manager/desc_manager.py
+@@ -52,6 +52,22 @@ class DescManager:
+         for env_idx in range(self.num_envs):
+             self.get_random_description(env_idx=env_idx)
+ 
++    def reset_selected(self, env_idx_list):
++        indices = list(env_idx_list)
++        if len(set(indices)) != len(indices) or any(i < 0 or i >= self.num_envs for i in indices):
++            raise IndexError("invalid or duplicate lane index")
++        for env_idx in indices:
++            self.instruction[env_idx] = []
++            self.get_random_description(env_idx=env_idx)
++
++    def get_one_description_for(self, env_idx):
++        if not 0 <= env_idx < self.num_envs:
++            raise IndexError("invalid lane index")
++        if not self.instruction[env_idx]:
++            return ""
++        self._set_env_seed(env_idx)
++        return np.random.choice(self.instruction[env_idx])
++
+     def get_random_description(self, env_idx):
+         if self.templates[env_idx] is None:
+             return
+@@ -77,11 +93,4 @@ class DescManager:
+                     break
+ 
+     def get_one_description(self):
+-        desc = []
+-        for env_idx in range(self.num_envs):
+-            if len(self.instruction[env_idx]) > 0:
+-                self._set_env_seed(env_idx)
+-                desc.append(np.random.choice(self.instruction[env_idx]))
+-            else:
+-                desc.append("")
+-        return desc
++        return [self.get_one_description_for(env_idx) for env_idx in range(self.num_envs)]
+diff --git a/robodojo_runtime/_source/env/observation_manager/obs_manager.py b/robodojo_runtime/_source/env/observation_manager/obs_manager.py
+index 190d3e2..deefd0d 100644
+--- a/robodojo_runtime/_source/env/observation_manager/obs_manager.py
++++ b/robodojo_runtime/_source/env/observation_manager/obs_manager.py
+@@ -73,6 +73,12 @@ class ObsManager:
+         self.desc_manager.reset()
+         self.instruction = self.desc_manager.get_one_description()
+ 
++    def reset_selected(self, env_idx_list):
++        indices = list(env_idx_list)
++        self.desc_manager.reset_selected(indices)
++        for env_idx in indices:
++            self.instruction[env_idx] = self.desc_manager.get_one_description_for(env_idx)
++
+     def get_obs(self, env_idx_list=None):  # batch
+         if env_idx_list is None:
+             env_idx_list = range(self.num_envs)
+diff --git a/robodojo_runtime/_source/env/reward_manager/func_parser.py b/robodojo_runtime/_source/env/reward_manager/func_parser.py
+index 12685f7..4f0a63c 100644
+--- a/robodojo_runtime/_source/env/reward_manager/func_parser.py
++++ b/robodojo_runtime/_source/env/reward_manager/func_parser.py
+@@ -24,18 +24,27 @@ class Func_Parser:
+         self.robot_origin_endpose = [{} for _ in range(self.num_envs)]
+         self.joint_ratio_transition_state = [{} for _ in range(self.num_envs)]
+ 
++    def reset_selected(self, env_idx_list):
++        for env_idx in env_idx_list:
++            self.pre_state[env_idx] = {}
++            self.robot_origin_endpose[env_idx] = {}
++            self.joint_ratio_transition_state[env_idx] = {}
++
+     def initialize(self, env):
+         self.env = env
+         self.layout_manager: LayoutManager = env.scene_manager.layout_manager
+         self.robot_manager: RobotManager = env.robot_manager
+ 
+-    def init_state(self):
++    def init_state(self, env_idx_list=None):
++        if env_idx_list is None:
++            env_idx_list = range(self.num_envs)
++        env_idx_list = list(env_idx_list)
+         types = [
+             "Rigid",
+             "Articulation",
+             "Garment",
+         ]
+-        for env_idx in range(self.num_envs):
++        for env_idx in env_idx_list:
+             if not self.env.success[env_idx]:
+                 continue
+             for type in types:
+@@ -53,7 +62,7 @@ class Func_Parser:
+ 
+         for robot in self.robot_manager.robot_list:
+             real_endpose = self.robot_manager.get_real_endpose(robot)
+-            for env_idx in range(self.num_envs):
++            for env_idx in env_idx_list:
+                 if not self.env.success[env_idx]:
+                     continue
+                 self.robot_origin_endpose[env_idx][robot.arm_name] = deepcopy(real_endpose[env_idx])
+diff --git a/robodojo_runtime/_source/env/reward_manager/reward_manager.py b/robodojo_runtime/_source/env/reward_manager/reward_manager.py
+index 1c520fc..a24eeec 100644
+--- a/robodojo_runtime/_source/env/reward_manager/reward_manager.py
++++ b/robodojo_runtime/_source/env/reward_manager/reward_manager.py
+@@ -1,3 +1,4 @@
++from contextlib import contextmanager
+ from typing import Any, List, Tuple
+ 
+ from env.reward_manager.func_parser import Func_Parser
+@@ -24,6 +25,7 @@ class RewardManager:
+         self.final_score_completed_count = [0] * self.num_envs
+         self.final_score_meta = [{"mode": None, "gradient": []} for _ in range(self.num_envs)]
+         self._gated_score_lst = None
++        self._registration_envs = None
+ 
+     def call_func_parser(self, Func: tuple, env_idx: int) -> float:
+         assert len(Func) == 2, "Incorrect Func Length"
+@@ -58,18 +60,58 @@ class RewardManager:
+         self.env = env
+         self.func_parser.initialize(env)
+ 
+-    def init_state(self):
+-        self.func_parser.init_state()
++    def reset_selected(self, env_idx_list):
++        """Clear episode-local reward state for selected global lane IDs."""
++        indices = list(env_idx_list)
++        if len(set(indices)) != len(indices) or any(i < 0 or i >= self.num_envs for i in indices):
++            raise IndexError("invalid or duplicate lane index")
++        self.func_parser.reset_selected(indices)
++        list_fields = (
++            "check_list", "final_check_list", "query_list", "trigger_check_list",
++            "trigger_query_list", "score_list", "score_achieved", "final_score_list",
++            "final_score_achieved",
++        )
++        for i in indices:
++            for field in list_fields:
++                getattr(self, field)[i] = []
++            self.score_completed_count[i] = 0
++            self.final_score_completed_count[i] = 0
++            self.score_meta[i] = {"mode": None, "gradient": []}
++            self.final_score_meta[i] = {"mode": None, "gradient": []}
++            self.score_trigger_meta[i] = None
++            if self._gated_score_lst is not None:
++                self._gated_score_lst[i] = 0.0
++
++    @contextmanager
++    def registration_lanes(self, env_idx_list):
++        """Restrict task reward registration while preserving other lanes."""
++        indices = list(env_idx_list)
++        if len(set(indices)) != len(indices) or any(i < 0 or i >= self.num_envs for i in indices):
++            raise IndexError("invalid or duplicate lane index")
++        previous = self._registration_envs
++        self._registration_envs = indices
++        try:
++            yield
++        finally:
++            self._registration_envs = previous
++
++    def _registration_indices(self):
++        return range(self.num_envs) if self._registration_envs is None else self._registration_envs
++
++    def init_state(self, env_idx_list=None):
++        self.func_parser.init_state(env_idx_list)
+ 
+     def check(self, check_list: List[Tuple[Any, ...] | List[Tuple[Any, ...]]]):
+-        for env_idx in range(self.num_envs):
++        for env_idx in self._registration_indices():
+             self.check_list[env_idx].append(check_list)
+ 
+     def check_single_env(self, env_idx: int, check_list: List[Tuple[Any, ...] | List[Tuple[Any, ...]]]):
++        if env_idx not in self._registration_indices():
++            raise ValueError("reward registration is outside the selected lanes")
+         self.check_list[env_idx].append(check_list)
+ 
+     def final_check(self, final_check_list: List[Tuple]):
+-        for env_idx in range(self.num_envs):
++        for env_idx in self._registration_indices():
+             self.final_check_list[env_idx].append(final_check_list)
+ 
+     def _validate_score_args(
+@@ -114,7 +156,7 @@ class RewardManager:
+     ):
+         self._validate_score_args(check_list, score_list, score_mode)
+ 
+-        for env_idx in range(self.num_envs):
++        for env_idx in self._registration_indices():
+             self.score_meta[env_idx] = {
+                 "mode": score_mode,
+                 "gradient": list(score_list),
+@@ -168,6 +210,8 @@ class RewardManager:
+         score_mode: str = "paired",
+     ):
+         """Register process-score checks for a single env (per-env variant)."""
++        if env_idx not in self._registration_indices():
++            raise ValueError("reward registration is outside the selected lanes")
+         self._validate_score_args(check_list, score_list, score_mode)
+         self.score_meta[env_idx] = {
+             "mode": score_mode,
+@@ -193,7 +237,7 @@ class RewardManager:
+         """Register score checks that are evaluated with ``final_check``."""
+         self._validate_score_args(check_list, score_list, score_mode)
+ 
+-        for env_idx in range(self.num_envs):
++        for env_idx in self._registration_indices():
+             self.final_score_meta[env_idx] = {
+                 "mode": score_mode,
+                 "gradient": list(score_list),
+@@ -230,18 +274,18 @@ class RewardManager:
+         )
+ 
+     def trigger_check(self, condition_check_list: List[Tuple], check_list: List[Tuple], trigger_mode="level"):
+-        for env_idx in range(self.num_envs):
++        for env_idx in self._registration_indices():
+             self.trigger_check_list[env_idx].append((condition_check_list, check_list, trigger_mode, False))
+ 
+     def query(self, query_list, aim_nums):
+         if isinstance(aim_nums, int):
+             aim_nums = [aim_nums] * self.num_envs
+-        for env_idx in range(self.num_envs):
++        for env_idx in self._registration_indices():
+             result = [query_list, aim_nums[env_idx], 0]
+             self.query_list[env_idx].append(result)
+ 
+     def trigger_query(self, condition_check_list, query_list, aim_num, trigger_mode="level"):
+-        for env_idx in range(self.num_envs):
++        for env_idx in self._registration_indices():
+             self.trigger_query_list[env_idx].append((condition_check_list, query_list, trigger_mode, False, aim_num, 0))
+ 
+     def check_once(self, check, env_idx, op="or"):
+diff --git a/robodojo_runtime/_source/env/robot_manager/control_manager.py b/robodojo_runtime/_source/env/robot_manager/control_manager.py
+index f7c72dd..4c68995 100644
+--- a/robodojo_runtime/_source/env/robot_manager/control_manager.py
++++ b/robodojo_runtime/_source/env/robot_manager/control_manager.py
+@@ -93,15 +93,15 @@ class ControlManager:  # Control sequences for all environments
+                 meta_ctrl_dict[key] = self.prev_control[env_idx][key]
+         return MetaControl(meta_ctrl_dict)
+ 
+-    def get_empty(self, env_idx_list=None):
++    def get_empty(self, env_idx_list=None, *, clear_unselected=True):
+         if env_idx_list is None:
+             env_idx_list = list(range(self.num_envs))
+         result = []
+         for i in range(self.num_envs):
+-            if i not in env_idx_list:
++            if i not in env_idx_list and clear_unselected:
+                 while not self.control_queue[i].is_empty():
+                     self.control_queue[i].pop()
+-            else:
++            elif i in env_idx_list:
+                 if self.control_queue[i].is_empty():
+                     result.append(i)
+         return result
+@@ -114,10 +114,10 @@ class ControlManager:  # Control sequences for all environments
+             idx = env_idx_list[i_th]
+             self.control_queue[idx].push(control_queue_list[i_th])
+ 
+-    def pop(self, env_idx_list=None):
++    def pop(self, env_idx_list=None, *, clear_unselected=True):
+         if env_idx_list is None:
+             env_idx_list = list(range(self.num_envs))
+-        empty_queue_list = self.get_empty(env_idx_list)
++        empty_queue_list = self.get_empty(env_idx_list, clear_unselected=clear_unselected)
+         assert len(empty_queue_list) == 0, f"[ERROR] Empty Control Queue: {empty_queue_list}"
+         res = []
+         for env_idx in range(self.num_envs):
+@@ -133,3 +133,12 @@ class ControlManager:  # Control sequences for all environments
+     def reset(self):  # clean all queue
+         self.control_queue = [ControlSeq() for _ in range(self.num_envs)]  # create queue
+         self.prev_control = [dict() for _ in range(self.num_envs)]
++
++    def reset_selected(self, env_idx_list):
++        """Clear only the specified lanes' pending and previous controls."""
++        indices = list(env_idx_list)
++        if len(set(indices)) != len(indices) or any(i < 0 or i >= self.num_envs for i in indices):
++            raise IndexError("invalid or duplicate lane index")
++        for idx in indices:
++            self.control_queue[idx] = ControlSeq()
++            self.prev_control[idx] = {}
+diff --git a/robodojo_runtime/_source/env/robot_manager/robot_manager.py b/robodojo_runtime/_source/env/robot_manager/robot_manager.py
+index 74de3df..ce1c017 100644
+--- a/robodojo_runtime/_source/env/robot_manager/robot_manager.py
++++ b/robodojo_runtime/_source/env/robot_manager/robot_manager.py
+@@ -98,7 +98,8 @@ class RobotManager:
+         if env_idx_list is None:
+             env_idx_list = range(self.num_envs)
+ 
+-        state_dict = [{} for _ in range(len(env_idx_list))]
++        # env_idx_list contains global lane IDs and need not be contiguous.
++        state_dict = {env_idx: {} for env_idx in env_idx_list}
+         for idx, robot in enumerate(self.robot_list):
+             if robot.robot_type == "arm":
+                 joint_list = self.get_joint(robot=robot)
+@@ -122,10 +123,13 @@ class RobotManager:
+         for env_idx in env_idx_list:
+             self.control_manager.update_prev_control(env_idx, MetaControl(state_dict[env_idx]))
+ 
+-    def set_origin_endpose(self):
++    def set_origin_endpose(self, env_idx_list=None):
++        if env_idx_list is None:
++            env_idx_list = range(self.num_envs)
++        env_idx_list = list(env_idx_list)
+         for idx, robot in enumerate(self.robot_list):
+             delta_endpose = self.get_delta_endpose(robot)
+-            for env_idx in range(self.num_envs):
++            for env_idx in env_idx_list:
+                 self.robot_origin_endpose[env_idx][robot.arm_name] = deepcopy(delta_endpose[env_idx])
+ 
+     def get_real_endpose(self, robot, env_idx_list=None, is_relative=True):
+diff --git a/robodojo_runtime/_source/src/collect_client/collect_env.py b/robodojo_runtime/_source/src/collect_client/collect_env.py
+index 9acfde1..ed8ca29 100644
+--- a/robodojo_runtime/_source/src/collect_client/collect_env.py
++++ b/robodojo_runtime/_source/src/collect_client/collect_env.py
+@@ -198,8 +198,10 @@ def create_collect_env(config, app, **kwargs):
+             self.obs_manager.initialize(self)
+ 
+         # ---------------- stepping ----------------
+-        def step(self, env_idx_list, decimation=1):
+-            meta_control_list = self.robot_manager.control_manager.pop(env_idx_list)
++        def step(self, env_idx_list, decimation=1, *, preserve_unselected=False):
++            meta_control_list = self.robot_manager.control_manager.pop(
++                env_idx_list, clear_unselected=not preserve_unselected
++            )
+             for _ in range(decimation):
+                 super().step(meta_control_list=meta_control_list)
+                 self.sim_step(render=False)
+@@ -216,6 +218,33 @@ def create_collect_env(config, app, **kwargs):
+                 self.step([env_idx])
+             self.reward_manager.step([env_idx])
+ 
++        def apply_targets(self, control_infos: list[dict], env_idx_list: list[int]):
++            """Advance selected lane controls together without clearing peer queues."""
++            if len(control_infos) != len(env_idx_list):
++                raise ValueError("one control is required for each lane")
++            if len(set(env_idx_list)) != len(env_idx_list) or any(
++                idx < 0 or idx >= self.num_envs for idx in env_idx_list
++            ):
++                raise IndexError("invalid or duplicate lane index")
++            if not env_idx_list:
++                return
++            manager = self.robot_manager.control_manager
++            if set(manager.get_empty(env_idx_list, clear_unselected=False)) != set(env_idx_list):
++                raise RuntimeError("selected control queues must be empty")
++            sequences = [
++                _expand_control_info(self, control, idx)
++                for control, idx in zip(control_infos, env_idx_list)
++            ]
++            manager.push(env_idx_list, sequences)
++            active = list(env_idx_list)
++            while active:
++                self.step(active, preserve_unselected=True)
++                empty = set(manager.get_empty(active, clear_unselected=False))
++                finished = [idx for idx in active if idx in empty]
++                if finished:
++                    self.reward_manager.step(finished)
++                active = [idx for idx in active if idx not in empty]
++
+         # ---------------- collection ----------------
+         def run_control_seq(self, seq, frame_callback=None):
+             """Execute a per-frame control sequence, recording an observation
+diff --git a/tests/test_control_manager.py b/tests/test_control_manager.py
+new file mode 100644
+index 0000000..ee8948c
+--- /dev/null
++++ b/tests/test_control_manager.py
+@@ -0,0 +1,46 @@
++"""Control queues must support shared-world lane selection safely."""
++
++import importlib.util
++from pathlib import Path
++
++
++def load_control_manager():
++    path = (Path(__file__).parents[1] / "robodojo_runtime" / "_source" / "env"
++            / "robot_manager" / "control_manager.py")
++    spec = importlib.util.spec_from_file_location("robodojo_control_manager_test", path)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module.ControlManager
++
++
++def test_selected_queue_operations_preserve_unselected_when_requested():
++    class Robot:
++        def get_robot_obs_name(self):
++            return []
++
++    manager = load_control_manager()(3, Robot())
++    manager.push([0, 1, 2], [[{}], [{}], [{}]])
++    assert manager.get_empty([0], clear_unselected=False) == []
++    manager.pop([0], clear_unselected=False)
++    assert manager.get_empty([0, 1, 2], clear_unselected=False) == [0]
++    manager.pop([2], clear_unselected=False)
++    assert manager.get_empty([1], clear_unselected=False) == []
++
++
++def test_legacy_queue_operations_still_clear_unselected():
++    manager = load_control_manager()(2, object())
++    manager.push([0, 1], [[{}], [{}]])
++    assert manager.get_empty([0]) == []
++    assert manager.control_queue[1].is_empty()
++
++
++def test_reset_selected_preserves_peer_queues_and_previous_controls():
++    manager = load_control_manager()(4, object())
++    manager.push([0, 1, 2, 3], [[{}], [{}], [{}], [{}]])
++    manager.prev_control = [{"lane": i} for i in range(4)]
++    manager.reset_selected([3, 1])
++    assert manager.control_queue[1].is_empty()
++    assert manager.control_queue[3].is_empty()
++    assert not manager.control_queue[0].is_empty()
++    assert not manager.control_queue[2].is_empty()
++    assert manager.prev_control == [{"lane": 0}, {}, {"lane": 2}, {}]
+diff --git a/tests/test_observation_lane_reset.py b/tests/test_observation_lane_reset.py
+new file mode 100644
+index 0000000..2291dde
+--- /dev/null
++++ b/tests/test_observation_lane_reset.py
+@@ -0,0 +1,27 @@
++from pathlib import Path
++import sys
++from types import SimpleNamespace
++
++import pytest
++
++sys.path.insert(0, str(Path(__file__).parents[1] / "robodojo_runtime" / "_source"))
++from env.description_manager.desc_manager import DescManager
++from env.observation_manager.obs_manager import ObsManager
++
++
++def test_selected_description_reset_leaves_peer_instructions_unchanged():
++    descriptions = DescManager(4, {"task": 1}, "task")
++    descriptions.templates = [[f"new lane {i}"] for i in range(4)]
++    descriptions.instruction = [[f"old lane {i}"] for i in range(4)]
++    descriptions.layout_manager = SimpleNamespace(get_label_descriptions=lambda **kwargs: [])
++    observations = object.__new__(ObsManager)
++    observations.desc_manager = descriptions
++    observations.instruction = [f"old lane {i}" for i in range(4)]
++
++    observations.reset_selected([3, 1])
++
++    assert observations.instruction == ["old lane 0", "new lane 1", "old lane 2", "new lane 3"]
++    assert descriptions.instruction[0] == ["old lane 0"]
++    assert descriptions.instruction[2] == ["old lane 2"]
++    with pytest.raises(IndexError):
++        observations.reset_selected([1, 1])
+diff --git a/tests/test_reward_lane_reset.py b/tests/test_reward_lane_reset.py
+new file mode 100644
+index 0000000..470847b
+--- /dev/null
++++ b/tests/test_reward_lane_reset.py
+@@ -0,0 +1,70 @@
++from copy import deepcopy
++from pathlib import Path
++import sys
++from types import SimpleNamespace
++
++import numpy as np
++import pytest
++
++sys.path.insert(0, str(Path(__file__).parents[1] / "robodojo_runtime" / "_source"))
++from env.reward_manager.reward_manager import RewardManager
++
++
++def test_selected_reward_reset_and_registration_preserve_peers():
++    reward = RewardManager(4)
++    reward.check([("old", {})])
++    reward.score([["old"]], [10])
++    reward.func_parser.pre_state = [{"lane": i} for i in range(4)]
++    reward._gated_score_lst = [1, 2, 3, 4]
++    peer_check = deepcopy(reward.check_list[0])
++    peer_score = deepcopy(reward.score_list[0])
++
++    reward.reset_selected([3, 1])
++    with reward.registration_lanes([3, 1]):
++        reward.check([("new", {})])
++        reward.score([["new"]], [20])
++
++    assert reward.check_list[0] == peer_check
++    assert reward.score_list[0] == peer_score
++    assert reward.check_list[1] == [[("new", {})]]
++    assert reward.check_list[3] == [[("new", {})]]
++    assert reward.func_parser.pre_state == [{"lane": 0}, {}, {"lane": 2}, {}]
++    assert reward._gated_score_lst == [1, 0, 3, 0]
++    reward.check([("after", {})])
++    assert all(row[-1] == [("after", {})] for row in reward.check_list)
++
++
++def test_selected_initial_state_only_changes_selected_lanes():
++    reward = RewardManager(4)
++    parser = reward.func_parser
++    parser.env = SimpleNamespace(success=[True] * 4)
++    parser.layout_manager = SimpleNamespace(
++        get_layout_records=lambda lane, kind: [{"inst_name": f"obj{lane}"}] if kind == "Rigid" else [],
++        get_instance_pose=lambda inst_name, env_idx: (np.array([env_idx, 0, 0]), np.array([1, 0, 0, 0])),
++    )
++    parser.robot_manager = SimpleNamespace(
++        robot_list=[SimpleNamespace(arm_name="arm")],
++        get_real_endpose=lambda robot: {i: [i] for i in range(4)},
++    )
++    parser.pre_state = [{"original": i} for i in range(4)]
++    reward.reset_selected([3, 1])
++    reward.init_state(iter([3, 1]))
++    assert parser.pre_state[0] == {"original": 0}
++    assert parser.pre_state[2] == {"original": 2}
++    np.testing.assert_array_equal(parser.pre_state[3]["obj3"]["pose"], [3, 0, 0, 1, 0, 0, 0])
++    assert parser.robot_origin_endpose[1]["arm"] == [1]
++    assert parser.robot_origin_endpose[0] == {}
++
++
++def test_registration_scope_restores_after_exception():
++    reward = RewardManager(2)
++    with pytest.raises(RuntimeError):
++        with reward.registration_lanes([1]):
++            raise RuntimeError("failed")
++    reward.check([("all", {})])
++    assert all(row == [[("all", {})]] for row in reward.check_list)
++    with pytest.raises(IndexError):
++        reward.reset_selected([1, 1])
++    with reward.registration_lanes([1]):
++        with pytest.raises(ValueError):
++            reward.check_single_env(0, [("not-selected", {})])
