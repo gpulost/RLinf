@@ -51,6 +51,8 @@ def validate(model):
  from torch.distributed.fsdp import FullyShardedDataParallel as FSDP,ShardingStrategy
  mods=[m for m in model.modules() if isinstance(m,FSDP)]
  if not mods or any(m.sharding_strategy!=ShardingStrategy.NO_SHARD for m in mods):raise ValueError('requires FSDP1 NO_SHARD')
+ from rlinf.algorithms.dm05_gradient_sync import validate_no_shard_orig_params
+ validate_no_shard_orig_params(model)
 
 def restore_idle_parameter_views(model):
  """Restore original Parameter identities after head-only/NO_SHARD forwards."""
@@ -95,71 +97,102 @@ def restore_direct_state(model,state):
   if src.shape!=dest.shape or src.dtype!=dest.dtype:raise ValueError('Model metadata mismatch: '+n)
   dest.copy_(src)
 
+def collective_call(fn, stage):
+ """Fail every rank together when rank-local checkpoint work fails."""
+ value = None
+ error = None
+ try:
+  value = fn()
+ except Exception as exc:
+  error = f"{type(exc).__name__}: {exc}"
+ errors = [None] * dist.get_world_size()
+ dist.all_gather_object(errors, error)
+ if any(item is not None for item in errors):
+  raise RuntimeError(f"Stream checkpoint {stage} failed across ranks: {errors}")
+ return value
+
+
 def save(model,optimizer,scheduler,path,step):
  from rlinf.utils.utils import get_rng_state
- validate(model);rank=dist.get_rank();world=dist.get_world_size();root=Path(path)/'stream_v1';root.mkdir(parents=True,exist_ok=True)
- if (root/'COMPLETE.json').exists():raise FileExistsError(root/'COMPLETE.json')
- start=time.monotonic();rng=get_rng_state();dist.barrier()
- restore_idle_parameter_views(model)
- state=direct_state(model)
- model_hash=fingerprint(state);hashes=[None]*world;dist.all_gather_object(hashes,model_hash)
+ rank=dist.get_rank();world=dist.get_world_size();root=Path(path)/'stream_v1'
+ def initialize():
+  validate(model);root.mkdir(parents=True,exist_ok=True)
+  if (root/'COMPLETE.json').exists(): raise FileExistsError(root/'COMPLETE.json')
+  return get_rng_state()
+ start=time.monotonic();rng=collective_call(initialize,'initialize')
+ state=collective_call(lambda:direct_state(model),'model state')
+ model_hash=collective_call(lambda:fingerprint(state),'model fingerprint')
+ hashes=[None]*world;dist.all_gather_object(hashes,model_hash)
  if len(set(hashes))!=1:
-  detail={k:fingerprint(v) for k,v in state.items()};all_details=[None]*world;dist.all_gather_object(all_details,detail)
+  detail=collective_call(lambda:{k:fingerprint(v) for k,v in state.items()},'divergence fingerprint')
+  all_details=[None]*world;dist.all_gather_object(all_details,detail)
   differences=[k for k in detail if len({d[k] for d in all_details})>1]
-  if rank==0:(root/'divergence.json').write_text(json.dumps(dict(keys=differences,rank_fingerprints=all_details),indent=2))
-  dist.barrier()
+  collective_call(lambda:(root/'divergence.json').write_text(json.dumps(dict(keys=differences,rank_fingerprints=all_details),indent=2)) if rank==0 else None,'divergence report')
   raise ValueError('NO_SHARD model replicas diverged: '+str(differences[:12]))
- result={}
- if rank==0:result['model']=write_tensor_file(state,root/'model.pt')
- del state;trim();dist.barrier()
- shared=dict(optimizer=optimizer.state_dict(),scheduler=scheduler.state_dict())
- opt_hash=fingerprint(shared);hashes=[None]*world;dist.all_gather_object(hashes,opt_hash)
+ model_receipt=collective_call(lambda:write_tensor_file(state,root/'model.pt') if rank==0 else None,'model write')
+ del state;trim()
+ shared=collective_call(lambda:dict(optimizer=optimizer.state_dict(),scheduler=scheduler.state_dict()),'optimizer state')
+ opt_hash=collective_call(lambda:fingerprint(shared),'optimizer fingerprint')
+ hashes=[None]*world;dist.all_gather_object(hashes,opt_hash)
  owners=[hashes.index(h) for h in hashes]
  for writer in sorted(set(owners)):
-  if rank==writer:
-   receipt=write_tensor_file(shared,root/f'optimizer_{rank}.pt');(root/f'optimizer_{rank}.json').write_text(json.dumps(receipt))
-  dist.barrier()
+  def write_optimizer():
+   if rank==writer:
+    receipt=write_tensor_file(shared,root/f'optimizer_{rank}.pt')
+    (root/f'optimizer_{rank}.json').write_text(json.dumps(receipt))
+  collective_call(write_optimizer,f'optimizer write {writer}')
  del shared;trim()
- receipt=write_tensor_file(dict(rng=rng,rank=rank,world_size=world,step=step),root/f'rank_state_{rank}.pt')
- (root/f'rank_{rank}.json').write_text(json.dumps(receipt));dist.barrier()
- if rank==0:
-  result.update(format='dm05_no_shard_deduplicated_v2',world_size=world,step=step,optimizer_fingerprints=hashes,optimizer_owners=owners,optimizers={str(i):json.loads((root/f'optimizer_{i}.json').read_text()) for i in sorted(set(owners))},training=[json.loads((root/f'rank_{i}.json').read_text()) for i in range(world)],seconds=time.monotonic()-start)
-  temp=root/'COMPLETE.pending';temp.write_text(json.dumps(result,indent=2)+'\n');temp.rename(root/'COMPLETE.json')
- dist.barrier();trim();return time.monotonic()-start
+ def write_rank():
+  receipt=write_tensor_file(dict(rng=rng,rank=rank,world_size=world,step=step),root/f'rank_state_{rank}.pt')
+  (root/f'rank_{rank}.json').write_text(json.dumps(receipt))
+ collective_call(write_rank,'rank state write')
+ def write_manifest():
+  if rank==0:
+   result=dict(model=model_receipt,format='dm05_no_shard_deduplicated_v2',world_size=world,step=step,
+    optimizer_fingerprints=hashes,optimizer_owners=owners,
+    optimizers={str(i):json.loads((root/f'optimizer_{i}.json').read_text()) for i in sorted(set(owners))},
+    training=[json.loads((root/f'rank_{i}.json').read_text()) for i in range(world)],seconds=time.monotonic()-start)
+   temp=root/'COMPLETE.pending';temp.write_text(json.dumps(result,indent=2)+'\n');temp.rename(root/'COMPLETE.json')
+ collective_call(write_manifest,'manifest write')
+ trim();return time.monotonic()-start
+
 
 def load(model,optimizer,scheduler,path):
  from rlinf.utils.utils import set_rng_state
- validate(model);rank=dist.get_rank();world=dist.get_world_size();source_root=Path(path)/'stream_v1';root=source_root
- m=json.loads((root/'COMPLETE.json').read_text())
- assert m==json.loads((source_root/'COMPLETE.json').read_text()),'Resume cache manifest mismatch'
- if m['world_size']!=world:raise ValueError('Resume requires same world size')
- if rank==0:
-  check_file(root,m['model'])
-  for info in m['optimizers'].values():check_file(root,info)
- dist.barrier();restore_idle_parameter_views(model);state=torch.load(root/m['model']['file'],map_location='cpu',weights_only=False,mmap=root!=source_root)
- restore_direct_state(model,state);del state;trim();dist.barrier()
- # One reader per host preserves the serial loader's per-node memory bound,
- # while using independent hosts concurrently instead of 64 global turns.
+ rank=dist.get_rank();world=dist.get_world_size();root=Path(path)/'stream_v1'
+ def read_manifest():
+  validate(model);manifest=json.loads((root/'COMPLETE.json').read_text())
+  if manifest['world_size']!=world:raise ValueError('Resume requires same world size')
+  return manifest
+ m=collective_call(read_manifest,'manifest read')
+ def verify_files():
+  if rank==0:
+   check_file(root,m['model'])
+   for info in m['optimizers'].values():check_file(root,info)
+ collective_call(verify_files,'checksum verification')
+ def restore_model():
+  state=torch.load(root/m['model']['file'],map_location='cpu',weights_only=False)
+  restore_direct_state(model,state)
+ collective_call(restore_model,'model restore');trim()
+ # One reader per host limits memory usage while independent hosts progress.
  import socket
  hosts=[None]*world;dist.all_gather_object(hosts,socket.gethostname())
  local_ranks=[r for r,h in enumerate(hosts) if h==hosts[rank]]
- slot=local_ranks.index(rank)
- rounds=max(hosts.count(h) for h in set(hosts))
- def mark(stage):
-  pass
+ slot=local_ranks.index(rank);rounds=max(hosts.count(h) for h in set(hosts))
  for reader in range(rounds):
-  if reader==slot:
-   mark('loading_optimizer')
-   info=m['optimizers'][str(m['optimizer_owners'][rank])]
-   payload=torch.load(root/info['file'],map_location='cpu',weights_only=False,mmap=root!=source_root)
-   optimizer.state.clear();torch.cuda.empty_cache();optimizer.load_state_dict(payload['optimizer']);scheduler.load_state_dict(payload['scheduler']);del payload;trim()
-   # Tiny CPU optimizer scalars must not retain a whole mmap file.
-   for state in optimizer.state.values():
-    for key,value in state.items():
-     if isinstance(value,torch.Tensor) and value.device.type=='cpu':state[key]=value.clone()
-   mark('optimizer_restored')
-  dist.barrier()
- payload=torch.load(check_file(root,m['training'][rank]),map_location='cpu',weights_only=False)
- assert payload['rank']==rank and payload['step']==m['step'];dist.barrier();set_rng_state(payload['rng'])
- dist.barrier()
+  def restore_optimizer():
+   if reader==slot:
+    info=m['optimizers'][str(m['optimizer_owners'][rank])]
+    payload=torch.load(root/info['file'],map_location='cpu',weights_only=False)
+    optimizer.state.clear();torch.cuda.empty_cache()
+    optimizer.load_state_dict(payload['optimizer']);scheduler.load_state_dict(payload['scheduler'])
+    for state in optimizer.state.values():
+     for key,value in state.items():
+      if isinstance(value,torch.Tensor) and value.device.type=='cpu':state[key]=value.clone()
+  collective_call(restore_optimizer,f'optimizer restore {reader}');trim()
+ def restore_rng():
+  payload=torch.load(check_file(root,m['training'][rank]),map_location='cpu',weights_only=False)
+  if payload['rank']!=rank or payload['step']!=m['step']:raise ValueError('Rank checkpoint metadata mismatch')
+  set_rng_state(payload['rng'])
+ collective_call(restore_rng,'rank RNG restore')
  return m['step']
