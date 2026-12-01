@@ -2573,10 +2573,10 @@ index 0000000..5bb5f24
 +        ]
 diff --git a/robodojo_runtime/worker_lifecycle.py b/robodojo_runtime/worker_lifecycle.py
 new file mode 100644
-index 0000000..6992202
+index 0000000..e02e1ac
 --- /dev/null
 +++ b/robodojo_runtime/worker_lifecycle.py
-@@ -0,0 +1,426 @@
+@@ -0,0 +1,450 @@
 +# Copyright 2026 The RPent Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -2639,6 +2639,28 @@ index 0000000..6992202
 +
 +def _remaining(deadline):
 +    return max(0, deadline - time.monotonic())
++
++
++def _wait_supervisor_exit(process, timeout):
++    """Wait for a child to become waitable, rather than for pipe EOF.
++
++    On Linux a multiprocessing sentinel pipe can reach EOF while the child
++    is still completing exit; a following waitpid(WNOHANG) can then return 0.
++    A pidfd only becomes readable after the task reaches an exited state.
++    """
++    if process.exitcode is not None:
++        return True
++    try:
++        pidfd = open_pidfd(process.pid)
++    except ProcessLookupError:
++        # Another multiprocessing cleanup may already have reaped the child.
++        if process.exitcode is not None:
++            return True
++        raise
++    try:
++        return bool(wait([pidfd], timeout=timeout))
++    finally:
++        os.close(pidfd)
 +
 +
 +class FramedSocket:
@@ -2960,7 +2982,7 @@ index 0000000..6992202
 +            ok, result = self._request("close", (clear_cache,), self._deadline("close"))
 +            if not ok:
 +                raise RuntimeError(result)
-+            if not wait([self._process.sentinel], timeout=self._timeouts["close"]):
++            if not _wait_supervisor_exit(self._process, self._timeouts["close"]):
 +                raise TimeoutError("RoboDojo shared worker did not exit after close acknowledgement")
 +        except BaseException as error:
 +            self._abort(error)
@@ -2986,7 +3008,9 @@ index 0000000..6992202
 +                        self._control.shutdown(socket.SHUT_WR)
 +                    with suppress(OSError):
 +                        self._rpc.socket.shutdown(socket.SHUT_RDWR)
-+                self._process.join(_SUPERVISOR_GRACE if force else 0)
++                if force and not _wait_supervisor_exit(self._process, _SUPERVISOR_GRACE):
++                    raise TimeoutError("Timed out reaping the RoboDojo shared worker supervisor")
++                self._process.join(0)
 +                if self._process.exitcode is None:
 +                    raise TimeoutError("Timed out reaping the RoboDojo shared worker supervisor")
 +                supervisor_exit = self._process.exitcode
@@ -4672,10 +4696,10 @@ index 0000000..81a2291
 +    assert (peer.linear.value, peer.angular.value) == (3, 4)
 diff --git a/tests/test_worker_lifecycle.py b/tests/test_worker_lifecycle.py
 new file mode 100644
-index 0000000..88cd992
+index 0000000..888a5a2
 --- /dev/null
 +++ b/tests/test_worker_lifecycle.py
-@@ -0,0 +1,529 @@
+@@ -0,0 +1,558 @@
 +# Copyright 2026 The RPent Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -4700,6 +4724,7 @@ index 0000000..88cd992
 +import sys
 +import threading
 +import time
++from contextlib import suppress
 +from pathlib import Path
 +from queue import Queue
 +from types import SimpleNamespace
@@ -4709,7 +4734,7 @@ index 0000000..88cd992
 +import pytest
 +
 +from robodojo_runtime import bridge, shared_world
-+from robodojo_runtime.worker_lifecycle import open_pidfd
++from robodojo_runtime.worker_lifecycle import _wait_supervisor_exit, open_pidfd
 +
 +pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux process ownership")
 +
@@ -4718,6 +4743,34 @@ index 0000000..88cd992
 +_HANGING_SEED = 13
 +_CLEANUP_ALLOWANCE = 6
 +_UNCLOSED_WORLD = None
++
++
++def test_supervisor_wait_requires_process_exit_not_sentinel_eof():
++    """Sentinel readability alone does not imply waitpid can reap a child."""
++    from multiprocessing.connection import wait
++
++    read_fd, write_fd = os.pipe()
++    child = os.fork()
++    if child == 0:
++        os.close(read_fd)
++        os.close(write_fd)
++        time.sleep(0.5)
++        os._exit(0)
++    os.close(write_fd)
++    process = SimpleNamespace(pid=child, exitcode=None)
++    try:
++        assert wait([read_fd], timeout=1)  # EOF can precede process exit.
++        assert not _wait_supervisor_exit(process, 0.05)
++        assert _wait_supervisor_exit(process, 2)
++        waited, status = os.waitpid(child, os.WNOHANG)
++        assert waited == child and os.waitstatus_to_exitcode(status) == 0
++        child = None
++    finally:
++        os.close(read_fd)
++        if child is not None:
++            with suppress(ProcessLookupError):
++                os.kill(child, signal.SIGKILL)
++            os.waitpid(child, 0)
 +
 +
 +class _ProcessIdentity(NamedTuple):
