@@ -92,7 +92,7 @@ index 2d2f2e5..f05546d 100644
  `assets_root()` defaults to the code root, or `ROBODOJO_ASSETS_ROOT` when
  set, and always names the directory **containing** `Assets/`.
 diff --git a/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py b/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
-index 39fbec1..d2e6786 100644
+index 39fbec1..de9ed7b 100644
 --- a/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
 +++ b/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
 @@ -14,6 +14,31 @@ import omni.replicator.core as rep
@@ -245,7 +245,7 @@ index 39fbec1..d2e6786 100644
              annotator.attach(self._render_product_path)
  
      def get_data(
-@@ -300,7 +338,10 @@ class CameraView(XFormPrim):
+@@ -300,7 +338,11 @@ class CameraView(XFormPrim):
          else:
              output_device = "cuda"
          # get the linear sensor data from the tiled annotator and (if needed) slice it to get only the RGB data
@@ -253,11 +253,12 @@ index 39fbec1..d2e6786 100644
 +        data = read_replicator_annotator(
 +            self._annotators[spec["name"]].get_data, device=output_device,
 +            camera=self.prim_paths, annotator=annotator_type, not_ready=CameraNotReady,
++            product_path=getattr(self, "_render_product_path", None),
 +        )
          # check whether returned data is a dict (used for segmentation)
          if isinstance(data, dict):
              tiled_data: wp.array = data["data"]
-@@ -308,6 +349,14 @@ class CameraView(XFormPrim):
+@@ -308,6 +350,14 @@ class CameraView(XFormPrim):
          else:
              tiled_data: wp.array = data
              info = {}
@@ -2080,16 +2081,69 @@ index a7d2463..82569cc 100644
          if self.n_envs == 1 and threading.current_thread() is not threading.main_thread():
 diff --git a/robodojo_runtime/camera_readiness.py b/robodojo_runtime/camera_readiness.py
 new file mode 100644
-index 0000000..7436d49
+index 0000000..142545e
 --- /dev/null
 +++ b/robodojo_runtime/camera_readiness.py
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,87 @@
 +"""Narrow detection and bounded retry for transient camera readiness."""
 +
 +import time
 +
 +
-+def read_replicator_annotator(read, *, device, camera, annotator, not_ready):
++_FULL_APERTURE = (0.0, 0.0, 1.0, 1.0)
++
++
++def restore_missing_full_aperture(settings, windows, *, target_present):
++    """Repair absent RTX coordinates only after validating all USD render windows.
++
++    Never rewrite partially configured coordinates or an authored non-default
++    window. `windows` includes every stage RenderProduct and RenderSettings.
++    """
++    values = [settings.get(f"/rtx/dataWindowNDC/{i}") for i in range(4)]
++    if all(value is not None for value in values):
++        return False
++    if any(value is not None for value in values):
++        raise RuntimeError(f"Partial RTX dataWindowNDC is unsafe to repair: {values}")
++    if not target_present or not windows or any(tuple(window) != _FULL_APERTURE for window in windows):
++        raise RuntimeError("Missing RTX dataWindowNDC with unknown or non-default USD render window")
++    settings.set('/rtx/dataWindowNDC', list(_FULL_APERTURE))
++    actual = [settings.get(f"/rtx/dataWindowNDC/{i}") for i in range(4)]
++    if tuple(actual) != _FULL_APERTURE:
++        raise RuntimeError(f"Failed to restore RTX dataWindowNDC: {actual}")
++    return True
++
++
++def _repair_missing_window(product_path):
++    if not product_path:
++        return False
++    import carb
++    import omni.usd
++    from pxr import UsdRender
++
++    settings = carb.settings.get_settings()
++    values = [settings.get(f"/rtx/dataWindowNDC/{i}") for i in range(4)]
++    if all(value is not None for value in values):
++        return False
++    stage = omni.usd.get_context().get_stage()
++    if stage is None:
++        raise RuntimeError("Missing USD stage while recovering RTX dataWindowNDC")
++    windows, products = [], set()
++    for prim in stage.Traverse():
++        if prim.IsA(UsdRender.Product):
++            obj = UsdRender.Product(prim)
++            products.add(str(prim.GetPath()))
++        elif prim.IsA(UsdRender.Settings):
++            obj = UsdRender.Settings(prim)
++        else:
++            continue
++        value = obj.GetDataWindowNDCAttr().Get()
++        if value is None:
++            raise RuntimeError(f"USD render window missing on {prim.GetPath()}")
++        windows.append(value)
++    return restore_missing_full_aperture(settings, windows, target_present=str(product_path) in products)
++
++
++def read_replicator_annotator(read, *, device, camera, annotator, not_ready, product_path=None):
 +    """Translate only Replicator's known missing overscan metadata failure."""
 +    try:
 +        return read(device=device)
@@ -2102,7 +2156,9 @@ index 0000000..7436d49
 +        if (str(error) == "unsupported operand type(s) for -: 'NoneType' and 'NoneType'"
 +                and code is not None and code.co_name == '_resize_data_for_overscan'
 +                and '/omni/replicator/core/scripts/utils/annotator_utils.py' in path):
-+            raise not_ready(f"Camera {camera}: annotator {annotator} overscan metadata is not ready") from error
++            restored = _repair_missing_window(product_path)
++            detail = "restored verified full-aperture RTX window" if restored else "overscan metadata is not ready"
++            raise not_ready(f"Camera {camera}: annotator {annotator} {detail}") from error
 +        raise
 +
 +
@@ -4421,6 +4477,62 @@ index 0000000..b5ca66d
 +def test_mdl_identity_rejects_missing_or_wrong_data(asset, name):
 +    with pytest.raises(RuntimeError, match='identity mismatch'):
 +        _verify_mdl_identity(asset, name, '/material.mdl', 'Wood', '/World/Mat')
+diff --git a/tests/test_missing_data_window.py b/tests/test_missing_data_window.py
+new file mode 100644
+index 0000000..33e63ed
+--- /dev/null
++++ b/tests/test_missing_data_window.py
+@@ -0,0 +1,50 @@
++import pytest
++
++from robodojo_runtime.camera_readiness import restore_missing_full_aperture
++
++
++class Settings:
++    def __init__(self, values):
++        self.values = list(values)
++        self.writes = []
++
++    def get(self, path):
++        return self.values[int(path.rsplit('/', 1)[1])]
++
++    def set(self, path, value):
++        self.writes.append((path, value))
++        self.values = list(value)
++
++
++def test_missing_window_restores_only_verified_full_aperture():
++    settings = Settings([None] * 4)
++    assert restore_missing_full_aperture(settings, [(0, 0, 1, 1)] * 4, target_present=True)
++    assert settings.values == [0, 0, 1, 1]
++    assert settings.writes == [('/rtx/dataWindowNDC', [0, 0, 1, 1])]
++
++
++def test_existing_non_default_window_is_never_modified():
++    settings = Settings([-0.1, -0.1, 1.1, 1.1])
++    assert not restore_missing_full_aperture(settings, [(0, 0, 1, 1)], target_present=True)
++    assert settings.writes == []
++
++
++@pytest.mark.parametrize('values,windows,target', [
++    ([None, 0, 1, 1], [(0, 0, 1, 1)], True),
++    ([None] * 4, [(0, 0, 1, 1), (-.1, -.1, 1.1, 1.1)], True),
++    ([None] * 4, [(0, 0, 1, 1)], False),
++    ([None] * 4, [], True),
++])
++def test_unsafe_or_unknown_window_fails_without_writing(values, windows, target):
++    settings = Settings(values)
++    with pytest.raises(RuntimeError):
++        restore_missing_full_aperture(settings, windows, target_present=target)
++    assert settings.writes == []
++
++
++def test_setting_write_must_take_effect():
++    class Broken(Settings):
++        def set(self, path, value):
++            self.writes.append((path, value))
++    with pytest.raises(RuntimeError, match='Failed to restore'):
++        restore_missing_full_aperture(Broken([None] * 4), [(0, 0, 1, 1)], target_present=True)
 diff --git a/tests/test_observation_lane_reset.py b/tests/test_observation_lane_reset.py
 new file mode 100644
 index 0000000..2291dde
