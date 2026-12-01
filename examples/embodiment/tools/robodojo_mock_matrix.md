@@ -1,0 +1,42 @@
+# RoboDojo resident-policy mock matrix controller
+
+This controller plans and summarizes eight-GPU tests. It does not supply or validate
+an experiment adapter; use an adapter derived from a successfully validated
+single-case experiment. Do not start the matrix while another experiment uses
+its GPUs. Run it inside the designated job after the single-case comparison
+supports proceeding and after checking that the job is idle.
+
+`python robodojo_mock_matrix.py plan` prints the nine cases. W is the number
+of World instances per GPU, mapped by the adapter to `pipeline_stage_num`; L
+is the number of lanes per World. Total environments equal `8 * W * L`. The
+48 requested action chunks per stage are held constant, so total workload
+changes across cases. Executed steps, resets and wall time must all be reported.
+
+The `run --output DIR [--repetitions N] ADAPTER [ARGS...]` command runs cases
+serially. It sets `MATRIX_WORLDS`, `MATRIX_LANES`, `MATRIX_GPUS`,
+`MATRIX_TOTAL_ENVS`, and a unique `MATRIX_OUTPUT`. The adapter must apply those
+settings to an otherwise fixed workload, load one real checkpoint-backed policy
+per GPU, keep it resident, replace only prediction, close all environments and
+workers, and exit nonzero on errors. Keep the real runtime, image, checkpoint,
+model settings, chunk length, scene and action policy fixed. A process lock
+prevents a second instance with the *same* output root; it is not a GPU lock.
+An operator or external scheduler must ensure GPU exclusivity and check for
+leftover processes after a failed or interrupted run.
+
+For each completed case the adapter writes:
+
+* `result.json`: `rollout_seconds`, actual `executed_steps`, and `resets`.
+* `resident.json`: `ranks`, an array of eight objects with distinct rank 0–7
+  and `gpu_uuid`, positive `cuda_parameter_bytes`, zero
+  `non_cuda_parameter_bytes`, and `verified_start`/`verified_end` true.
+  These are adapter assertions, not an independent GPU attestation. Archive
+  parameter and buffer device summaries, PID, GPU UUID, measured allocated and
+  reserved memory, checkpoint identity, and source/config hashes separately.
+  Investigate CPU buffers explicitly.
+
+The controller stops at the first error or missing/invalid measurements and
+never overwrites a run directory. `summary --output DIR` prints median wall
+time and actual executed steps/s. Additional analysis should include latency
+distribution, rank imbalance, reset counts, GPU peak memory, cold starts and
+repetitions. Matching resident parameters does not match activations, kernel
+contention, full Actor Channel collector/dispatcher or learning semantics.
