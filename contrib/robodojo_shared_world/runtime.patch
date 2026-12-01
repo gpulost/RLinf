@@ -1121,6 +1121,79 @@ index a73dedc..3f76fe9 100644
                          if "visual" in inst:
                              visual_cfg = inst.get("visual")
                              if isinstance(visual_cfg, DictConfig):
+diff --git a/robodojo_runtime/_source/env/scene_manager/objects/ground.py b/robodojo_runtime/_source/env/scene_manager/objects/ground.py
+index 5a7d81b..211e91e 100644
+--- a/robodojo_runtime/_source/env/scene_manager/objects/ground.py
++++ b/robodojo_runtime/_source/env/scene_manager/objects/ground.py
+@@ -14,7 +14,7 @@ from isaacsim.core.utils.prims import (
+ )
+ from isaacsim.core.utils.stage import get_current_stage
+ from isaacsim.core.utils.string import find_unique_string_name
+-from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
++from robodojo_runtime.mdl_material import create_verified_mdl, bind_verified_mdl
+ import numpy as np
+ from omegaconf import DictConfig
+ import omni.kit.commands
+@@ -427,13 +427,10 @@ class Ground:
+         """
+         mdl_file = material_config.get("mdl_file")
+         if not mdl_file:
+-            print("Warning: MDL material requires 'mdl_file'. Skipping.")
+-            return
++            raise ValueError("MDL material requires 'mdl_file'")
+         resolved_mdls = resolve_mdl_paths(mdl_file)
+         if not resolved_mdls:
+-            print(f"Warning: No .mdl files found at: {mdl_file}. Skipping.")
+-            self._apply_color_material({"color": self.base_color})
+-            return
++            raise FileNotFoundError(f"No .mdl files found at: {mdl_file}")
+ 
+         mdl_path = resolved_mdls[0]
+ 
+@@ -447,35 +444,14 @@ class Ground:
+             initial_name=f"{looks_path}/mdl_material",
+             is_unique_fn=lambda x: not is_prim_path_valid(x),
+         )
+-        # Use create_mdl_material to create the material (MDL material is already complete)
+-        try:
+-            # Create the MDL material
+-            create_mdl_material(mdl_path, mdl_name, material_path)
+-            self.current_material_path = material_path
+-            self.current_visual_material = PreviewSurface(material_path)
+-
+-            # Bind material to the ground prim
+-            omni.kit.commands.execute(
+-                "BindMaterialCommand",
+-                prim_path=self.prim_path,
+-                material_path=material_path,
+-                strength=UsdShade.Tokens.strongerThanDescendants,
+-            )
+-
+-            children_prims = prims_utils.get_prim_children(self.geometry_prim.prim)
+-            for prim in children_prims:
+-                if prim.GetTypeName() in ["Mesh", "GeomSubset"]:
+-                    omni.kit.commands.execute(
+-                        "BindMaterialCommand",
+-                        prim_path=prim.GetPath(),
+-                        material_path=material_path,
+-                        strength=UsdShade.Tokens.strongerThanDescendants,
+-                    )
+-
+-        except Exception as e:
+-            print(f"Warning: Failed to apply MDL material: {e}")
+-            # Fallback to color material
+-            self._apply_color_material({"color": self.base_color})
++        # A requested MDL must bind successfully; do not silently change its appearance.
++        create_verified_mdl(mdl_path, mdl_name, material_path)
++        self.current_material_path = material_path
++        self.current_visual_material = PreviewSurface(material_path)
++        bind_verified_mdl(self.prim_path, material_path, UsdShade.Tokens.strongerThanDescendants)
++        for prim in prims_utils.get_prim_children(self.geometry_prim.prim):
++            if prim.GetTypeName() in ["Mesh", "GeomSubset"]:
++                bind_verified_mdl(prim.GetPath(), material_path, UsdShade.Tokens.strongerThanDescendants)
+ 
+     def _apply_color_material(self, material_config: dict):
+         """Apply a color material to the ground using PreviewSurface.
 diff --git a/robodojo_runtime/_source/env/scene_manager/objects/rigid.py b/robodojo_runtime/_source/env/scene_manager/objects/rigid.py
 index 0a2f092..6e49698 100644
 --- a/robodojo_runtime/_source/env/scene_manager/objects/rigid.py
@@ -1174,6 +1247,72 @@ index 0a2f092..6e49698 100644
      def destroy(self):
          self._rigid_prim_view.disable_gravities()
          self._geometry_prim_view.disable_collision()
+diff --git a/robodojo_runtime/_source/env/scene_manager/objects/table.py b/robodojo_runtime/_source/env/scene_manager/objects/table.py
+index 8ba4c70..5c4264d 100644
+--- a/robodojo_runtime/_source/env/scene_manager/objects/table.py
++++ b/robodojo_runtime/_source/env/scene_manager/objects/table.py
+@@ -14,7 +14,7 @@ from isaacsim.core.utils.prims import (
+ )
+ import isaacsim.core.utils.stage as stage_utils
+ from isaacsim.core.utils.string import find_unique_string_name
+-from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
++from robodojo_runtime.mdl_material import create_verified_mdl, bind_verified_mdl
+ import numpy as np
+ import omni.kit.commands
+ from omni.physx.scripts import physicsUtils
+@@ -150,8 +150,7 @@ class Table(SingleGeometryPrim, SingleRigidPrim):
+         resolved_mdl_path = resolve_path(self.mdl_file_path)
+ 
+         if not resolved_mdl_path:
+-            print(f"Warning: MDL material path not found: {self.mdl_file_path}")
+-            return
++            raise FileNotFoundError(f"MDL material path not found: {self.mdl_file_path}")
+ 
+         if not self.mdl_name:
+             mdl_name = os.path.splitext(os.path.basename(resolved_mdl_path))[0]
+@@ -162,7 +161,7 @@ class Table(SingleGeometryPrim, SingleRigidPrim):
+             is_unique_fn=lambda x: not is_prim_path_valid(x),
+         )
+         self.materials_prim_path = material_path
+-        create_mdl_material(resolved_mdl_path, mdl_name, self.materials_prim_path)
++        create_verified_mdl(resolved_mdl_path, mdl_name, self.materials_prim_path)
+         self.apply_material()
+ 
+         self._default_linear_velocity = [0.0, 0.0, 0.0]
+@@ -219,27 +218,9 @@ class Table(SingleGeometryPrim, SingleRigidPrim):
+             mdl_name: Name of the material in the MDL file (optional)
+         """
+ 
+-        try:
+-            # Bind material to the prim and its children
+-            omni.kit.commands.execute(
+-                "BindMaterialCommand",
+-                prim_path=self.prim_path,
+-                material_path=self.materials_prim_path,
+-                strength=UsdShade.Tokens.strongerThanDescendants,
+-            )
+-
+-            children_prims = prims_utils.get_prim_children(self.prim)
+-            for prim in children_prims:
+-                if prim.GetTypeName() in ["Mesh", "GeomSubset"]:
+-                    omni.kit.commands.execute(
+-                        "BindMaterialCommand",
+-                        prim_path=prim.GetPath(),
+-                        material_path=self.materials_prim_path,
+-                        strength=UsdShade.Tokens.strongerThanDescendants,
+-                    )
+-
+-            self.visual_material_path = self.materials_prim_path
+-            self.visual_material = PreviewSurface(self.materials_prim_path)
+-
+-        except Exception as e:
+-            print(f"Warning: Failed to apply MDL material {self.materials_prim_path}: {e}")
++        bind_verified_mdl(self.prim_path, self.materials_prim_path, UsdShade.Tokens.strongerThanDescendants)
++        for prim in prims_utils.get_prim_children(self.prim):
++            if prim.GetTypeName() in ["Mesh", "GeomSubset"]:
++                bind_verified_mdl(prim.GetPath(), self.materials_prim_path, UsdShade.Tokens.strongerThanDescendants)
++        self.visual_material_path = self.materials_prim_path
++        self.visual_material = PreviewSurface(self.materials_prim_path)
 diff --git a/robodojo_runtime/_source/env/scene_manager/scene_manager.py b/robodojo_runtime/_source/env/scene_manager/scene_manager.py
 index 470619e..0ab52c5 100644
 --- a/robodojo_runtime/_source/env/scene_manager/scene_manager.py
@@ -2185,6 +2324,82 @@ index 0000000..122a5c1
 +            yield
 +        finally:
 +            direct_rl_env_module.ViewportCameraController = original
+diff --git a/robodojo_runtime/mdl_material.py b/robodojo_runtime/mdl_material.py
+new file mode 100644
+index 0000000..41b4e36
+--- /dev/null
++++ b/robodojo_runtime/mdl_material.py
+@@ -0,0 +1,70 @@
++"""Ensure Isaac Kit's USD material commands are present and verify their results."""
++
++from pathlib import Path
++
++
++def _ensure_usd_commands(commands, command_module):
++    """Restore only missing USD commands; reject ambiguous or wrong registrations."""
++    for name, cls in (
++        ("CreateMdlMaterialPrim", command_module.CreateMdlMaterialPrimCommand),
++        ("BindMaterial", command_module.BindMaterialCommand),
++        ("CreatePrim", command_module.CreatePrimCommand),
++    ):
++        registered = commands.get_command_class(name)
++        if registered is None:
++            commands.register(cls)
++            registered = commands.get_command_class(name)
++        if registered is not cls:
++            raise RuntimeError(f"Required USD command {name} is unavailable or ambiguous")
++
++
++def _verify_mdl_identity(asset, name, mdl_path, mdl_name, material_path):
++    asset_path = getattr(asset, "resolvedPath", "") or getattr(asset, "path", asset)
++    if not isinstance(asset_path, str) or not asset_path or Path(asset_path).resolve() != Path(mdl_path).resolve() or name != mdl_name:
++        raise RuntimeError(f"MDL shader identity mismatch at {material_path}: expected {mdl_path}::{mdl_name}")
++
++
++def create_verified_mdl(mdl_path, mdl_name, material_path):
++    """Create the requested MDL using Isaac's implementation and verify identity."""
++    import omni.kit.commands as commands
++    import omni.usd
++    import omni.usd.commands.usd_commands as usd_commands
++    from isaacsim.replicator.behavior.utils.scene_utils import create_mdl_material
++    from pxr import UsdShade
++
++    _ensure_usd_commands(commands, usd_commands)
++    material = create_mdl_material(mdl_path, mdl_name, material_path)
++    if not material or not material.GetPrim().IsValid() or str(material.GetPath()) != str(material_path):
++        raise RuntimeError(f"MDL material was not created at {material_path}")
++    shader_prim = omni.usd.get_shader_from_material(material.GetPrim(), get_prim=True)
++    if shader_prim is None or not shader_prim.IsValid():
++        raise RuntimeError(f"MDL shader missing at {material_path}")
++    shader = UsdShade.Shader(shader_prim)
++    asset = shader.GetSourceAsset("mdl")
++    name = shader.GetSourceAssetSubIdentifier("mdl")
++    if asset is None:
++        # Isaac's opt-in legacy MDL schema stores equivalent values on the prim.
++        module_attr = shader_prim.GetAttribute("module")
++        name_attr = shader_prim.GetAttribute("name")
++        asset = module_attr.Get() if module_attr else None
++        name = name_attr.Get() if name_attr else None
++    _verify_mdl_identity(asset, name, mdl_path, mdl_name, material_path)
++    return material
++
++
++def bind_verified_mdl(prim_path, material_path, strength):
++    """Bind the requested material and fail if the resulting binding differs."""
++    import omni.kit.commands as commands
++    import omni.usd
++    import omni.usd.commands.usd_commands as usd_commands
++    from pxr import UsdShade
++
++    _ensure_usd_commands(commands, usd_commands)
++    ok, _ = commands.execute("BindMaterialCommand", prim_path=prim_path,
++                             material_path=material_path, strength=strength)
++    if not ok:
++        raise RuntimeError(f"Failed to bind MDL {material_path} to {prim_path}")
++    prim = omni.usd.get_context().get_stage().GetPrimAtPath(prim_path)
++    bound, _ = UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial()
++    if not bound or str(bound.GetPath()) != str(material_path):
++        raise RuntimeError(f"MDL binding mismatch for {prim_path}: expected {material_path}")
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
 index 0000000..8c9eaac
@@ -3964,6 +4179,82 @@ index 0000000..a51e62a
 +        assert module.ViewportCameraController(env, cfg) is expected
 +    assert calls == [(env, cfg)]
 +    assert module.ViewportCameraController is original
+diff --git a/tests/test_mdl_material.py b/tests/test_mdl_material.py
+new file mode 100644
+index 0000000..b5ca66d
+--- /dev/null
++++ b/tests/test_mdl_material.py
+@@ -0,0 +1,70 @@
++from types import SimpleNamespace
++
++import pytest
++
++from robodojo_runtime.mdl_material import _ensure_usd_commands, _verify_mdl_identity
++
++
++class CreateMdlMaterialPrimCommand:
++    pass
++
++
++class BindMaterialCommand:
++    pass
++
++
++class CreatePrimCommand:
++    pass
++
++
++COMMANDS = SimpleNamespace(CreateMdlMaterialPrimCommand=CreateMdlMaterialPrimCommand,
++                           BindMaterialCommand=BindMaterialCommand, CreatePrimCommand=CreatePrimCommand)
++
++
++class Registry:
++    def __init__(self, rows=None):
++        self.rows = dict(rows or {})
++        self.registered = []
++
++    def get_command_class(self, name):
++        return self.rows.get(name)
++
++    def register(self, cls):
++        self.registered.append(cls)
++        self.rows[cls.__name__.removesuffix('Command')] = cls
++
++
++def test_missing_commands_are_repaired_without_touching_existing():
++    registry = Registry({'CreatePrim': CreatePrimCommand})
++    _ensure_usd_commands(registry, COMMANDS)
++    assert registry.registered == [CreateMdlMaterialPrimCommand, BindMaterialCommand]
++    _ensure_usd_commands(registry, COMMANDS)
++    assert len(registry.registered) == 2
++
++
++def test_wrong_or_ambiguous_registration_is_not_accepted():
++    registry = Registry({'CreateMdlMaterialPrim': object()})
++    with pytest.raises(RuntimeError, match='unavailable or ambiguous'):
++        _ensure_usd_commands(registry, COMMANDS)
++    assert registry.registered == []
++
++    class Ambiguous(Registry):
++        def get_command_class(self, name):
++            return None
++    registry = Ambiguous()
++    with pytest.raises(RuntimeError, match='unavailable or ambiguous'):
++        _ensure_usd_commands(registry, COMMANDS)
++
++
++def test_mdl_identity_accepts_legacy_string_and_asset_path(tmp_path):
++    expected = tmp_path / 'material.mdl'
++    expected.write_text('material')
++    for asset in (str(expected), SimpleNamespace(path=str(expected), resolvedPath=''),
++                  SimpleNamespace(path='ignored', resolvedPath=str(expected))):
++        _verify_mdl_identity(asset, 'Wood', str(expected), 'Wood', '/World/Mat')
++
++
++@pytest.mark.parametrize('asset,name', [(None, 'Wood'), ('', 'Wood'), ('/not/the/file.mdl', 'Wood'), ('/material.mdl', None)])
++def test_mdl_identity_rejects_missing_or_wrong_data(asset, name):
++    with pytest.raises(RuntimeError, match='identity mismatch'):
++        _verify_mdl_identity(asset, name, '/material.mdl', 'Wood', '/World/Mat')
 diff --git a/tests/test_observation_lane_reset.py b/tests/test_observation_lane_reset.py
 new file mode 100644
 index 0000000..2291dde
