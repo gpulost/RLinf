@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 2d2f2e5..55c5397 100644
+index 2d2f2e5..1eb9c98 100644
 --- a/README.md
 +++ b/README.md
-@@ -108,13 +108,28 @@ Observations include `full_image`, optional wrist images, flat `state`,
+@@ -108,13 +108,32 @@ Observations include `full_image`, optional wrist images, flat `state`,
  Step returns observations, chunk-total rewards, latched termination/truncation
  arrays of shape `(N,)`, and per-slot info dictionaries. It never auto-resets.
  
@@ -26,7 +26,11 @@ index 2d2f2e5..55c5397 100644
 +then installs the selected lane states without advancing shared physics.
 +The live scene keeps a bounded pool of bottle assets per lane to preserve
 +PhysX views across resets. The reset process adds transient GPU memory and
-+startup time. Use a single Vulkan ICD and one visible CUDA GPU per application.
++startup time. Each shared worker requires Linux Landlock, the NVIDIA Vulkan ICD
++and one visible CUDA GPU. Set `CUDA_VISIBLE_DEVICES` to the allocator's single
++ordinal or full GPU UUID on a multi-GPU host. Inside the spawned workers the CUDA
++and Kit device indices are both 0. The reset process inherits the live worker's
++device-node restrictions and verifies that it resolved the same PCI device.
 +Fixed layouts replay saved poses and random mode samples saved templates
 +with fresh simulation seeds. Other tasks and robot configurations should
 +use isolated slots.
@@ -721,7 +725,7 @@ index 9acfde1..e351434 100644
          def run_control_seq(self, seq, frame_callback=None):
              """Execute a per-frame control sequence, recording an observation
 diff --git a/robodojo_runtime/bridge.py b/robodojo_runtime/bridge.py
-index a7d2463..1a3a8ef 100644
+index a7d2463..4a2a119 100644
 --- a/robodojo_runtime/bridge.py
 +++ b/robodojo_runtime/bridge.py
 @@ -14,9 +14,9 @@
@@ -737,7 +741,15 @@ index a7d2463..1a3a8ef 100644
  """
  
  from __future__ import annotations
-@@ -47,31 +47,29 @@ DEFAULT_ACTION_DIMS = (6, 6, 1, 1)
+@@ -35,6 +35,7 @@ from typing import Any
+ import numpy as np
+ 
+ from robodojo_runtime import assets_root, source_root
++from robodojo_runtime.gpu_binding import GPUIdentity, bind_shared_gpu
+ 
+ logger = logging.getLogger(__name__)
+ JOINT_KEYS = (
+@@ -47,31 +48,29 @@ DEFAULT_ACTION_DIMS = (6, 6, 1, 1)
  
  
  def _random_reset(env) -> None:
@@ -780,7 +792,7 @@ index a7d2463..1a3a8ef 100644
              break
      env.obs_manager.reset()
      env.setup_scene()
-@@ -278,10 +276,38 @@ def validate_action(action: dict, action_type: str, action_dims=DEFAULT_ACTION_D
+@@ -278,10 +277,45 @@ def validate_action(action: dict, action_type: str, action_dims=DEFAULT_ACTION_D
      return result
  
  
@@ -816,63 +828,71 @@ index a7d2463..1a3a8ef 100644
      """Own one steppable scene and its Isaac application on the main thread."""
  
 -    def __init__(self, task_config: dict):
-+    def __init__(self, task_config: dict, *, n_envs: int = 1, fast_shutdown: bool = False):
++    def __init__(
++        self,
++        task_config: dict,
++        *,
++        n_envs: int = 1,
++        fast_shutdown: bool = False,
++        gpu: GPUIdentity | None = None,
++    ):
          self._closed = False
          self.env = None
          self.app = None
-@@ -306,8 +332,22 @@ class NativeEnv:
+@@ -304,6 +338,14 @@ class NativeEnv:
+         self._terminated = False
+         self._truncated = False
          self._last_obs = None
++        shared = task_config.get("shared_world", False)
++        device = task_config.get("device", "cuda:0")
++        cuda_device = task_config.get("cuda_device", 0)
++        if shared:
++            if device not in {"cuda", "cuda:0", "cpu"} or cuda_device != 0:
++                raise ValueError("shared_world requires local CUDA device 0")
++            self._gpu = bind_shared_gpu(gpu)
++
          from isaaclab.app import AppLauncher
  
-+        if task_config.get("shared_world", False):
-+            # Vulkan still sees physical ordinals when CUDA is restricted to a
-+            # single device. Keep physics on CUDA's process-local ordinal.
-+            class SingleGPUAppLauncher(AppLauncher):
-+                def _resolve_device_settings(self, launcher_args):
-+                    super()._resolve_device_settings(launcher_args)
-+                    visible = os.environ.get("CUDA_VISIBLE_DEVICES", "")
-+                    if visible.isdecimal():
-+                        launcher_args["active_gpu"] = int(visible)
-+
-+            launcher = SingleGPUAppLauncher
-+        else:
-+            launcher = AppLauncher
-+
          parser = argparse.ArgumentParser()
--        AppLauncher.add_app_launcher_args(parser)
-+        launcher.add_app_launcher_args(parser)
+@@ -311,21 +353,33 @@ class NativeEnv:
          args = parser.parse_args([])
          args.headless = task_config.get("headless", True)
          args.enable_cameras = True
-@@ -317,15 +357,24 @@ class NativeEnv:
+-        args.device = task_config.get("device", "cuda:0")
++        args.device = device
+         args.kit_args = task_config.get("kit_args", "") + (
+             " --enable isaacsim.replicator.behavior --enable isaacsim.sensors.camera"
          )
          args.task = task_config["task_name"]
          args.env_cfg_type = task_config.get("env_cfg_type", "arx_x5")
 -        args.num_envs = 1
+-        args.cuda_device = task_config.get("cuda_device", 0)
 +        args.num_envs = n_envs
-         args.cuda_device = task_config.get("cuda_device", 0)
++        args.cuda_device = cuda_device
          args.save_dir = task_config.get("save_dir", os.getcwd())
--        self.app = AppLauncher(args).app
-+        if task_config.get("shared_world", False):
++        if shared:
++            args.kit_args += (
++                " --/renderer/activeGpu=0 --/renderer/gpuEnumeration/glInterop/enabled=false"
++            )
 +            args.multi_gpu = False
 +            args.fast_shutdown = fast_shutdown
-+        self.app = launcher(args).app
+         self.app = AppLauncher(args).app
          try:
              # The source tree imports Isaac modules, so import it only after launch.
              from src.collect_client.collect_env import create_collect_env
  
 -            self.env = create_collect_env(_build_env_cfg(args), self.app)
 +            config = _build_env_cfg(args)
-+            if task_config.get("shared_world", False) and config.sim.get("device", "cpu") != "cpu":
++            if shared and config.sim.get("device", "cpu") != "cpu":
 +                raise ValueError("shared_world requires RoboDojo CPU PhysX")
-+            kwargs = {"shared_world": True} if task_config.get("shared_world", False) else {}
++            kwargs = {"shared_world": True} if shared else {}
 +            self.env = create_collect_env(config, self.app, **kwargs)
 +            if self.env.num_envs != n_envs:
 +                raise ValueError(f"Task limits the scene to {self.env.num_envs} of {n_envs} lanes")
          except BaseException:
              try:
                  self.close(False)
-@@ -364,25 +413,8 @@ class NativeEnv:
+@@ -364,25 +418,8 @@ class NativeEnv:
          if self._last_obs is not None and (self._terminated or self._truncated):
              return self._last_obs
          native = self.get_native_obs()
@@ -900,7 +920,7 @@ index a7d2463..1a3a8ef 100644
  
      def apply_action(
          self, action: dict, action_type: str = "joint", *, eval_fair: bool = False
-@@ -449,15 +481,31 @@ class NativeEnv:
+@@ -449,15 +486,31 @@ class NativeEnv:
          if threading.current_thread() is not threading.main_thread():
              raise RuntimeError("Isaac teardown must run on the main thread")
          self._closed = True
@@ -934,7 +954,7 @@ index a7d2463..1a3a8ef 100644
              if clear_cache:
                  import gc
  
-@@ -478,7 +526,7 @@ class NativeEnv:
+@@ -478,7 +531,7 @@ class NativeEnv:
              destroy()
  
      @staticmethod
@@ -943,7 +963,7 @@ index a7d2463..1a3a8ef 100644
          import omni.replicator.core as rep
          from omni.syntheticdata import SyntheticData
  
-@@ -487,17 +535,30 @@ class NativeEnv:
+@@ -487,17 +540,30 @@ class NativeEnv:
          SyntheticData.Get().reset(usd=False)
          rep.orchestrator.set_capture_on_play(False)
          rep.orchestrator.stop()
@@ -978,7 +998,7 @@ index a7d2463..1a3a8ef 100644
              try:
                  result = getattr(native, method)(*args)
                  connection.send((True, result))
-@@ -511,22 +572,25 @@ def _worker(connection, task_config: dict) -> None:
+@@ -511,22 +577,25 @@ def _worker(connection, task_config: dict) -> None:
          connection.send((False, traceback.format_exc()))
      finally:
          if native is not None:
@@ -1008,7 +1028,7 @@ index a7d2463..1a3a8ef 100644
              raise
  
      def _receive(self):
-@@ -541,22 +605,47 @@ class _RemoteEnv:
+@@ -541,22 +610,47 @@ class _RemoteEnv:
  
      def close(self, clear_cache: bool):
          try:
@@ -1059,7 +1079,7 @@ index a7d2463..1a3a8ef 100644
      def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
          if n_envs <= 0 or len(env_seeds) != n_envs:
              raise ValueError("n_envs must be positive with one seed per slot")
-@@ -565,6 +654,13 @@ class VectorEnv:
+@@ -565,6 +659,13 @@ class VectorEnv:
          self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
          self._closed = False
          self.envs = []
@@ -1073,7 +1093,7 @@ index a7d2463..1a3a8ef 100644
          try:
              for index in range(n_envs):
                  config = dict(task_config)
-@@ -595,12 +691,19 @@ class VectorEnv:
+@@ -595,12 +696,19 @@ class VectorEnv:
          )
          if len(set(indices)) != len(indices) or any(i < 0 or i >= self.n_envs for i in indices):
              raise IndexError("invalid or duplicate environment index")
@@ -1093,7 +1113,7 @@ index a7d2463..1a3a8ef 100644
          return [self._call(i, "get_obs") for i in range(self.n_envs)]
  
      def step(self, actions) -> tuple:
-@@ -621,7 +724,11 @@ class VectorEnv:
+@@ -621,7 +729,11 @@ class VectorEnv:
              raise ValueError("actions must have shape (N, positive H, sum(action_dims))")
          if not np.isfinite(actions).all():
              raise ValueError("actions must be finite")
@@ -1106,7 +1126,7 @@ index a7d2463..1a3a8ef 100644
          obs, rewards, terminated, truncated, infos = zip(*results)
          return (
              list(obs),
-@@ -633,15 +740,21 @@ class VectorEnv:
+@@ -633,15 +745,21 @@ class VectorEnv:
  
      def check_seeds(self, seeds: list[int]) -> list[bool]:
          """Validate seeds against the native layout inventory."""
@@ -1129,9 +1149,263 @@ index a7d2463..1a3a8ef 100644
          errors = []
          for env in self.envs:
              try:
+diff --git a/robodojo_runtime/gpu_binding.py b/robodojo_runtime/gpu_binding.py
+new file mode 100644
+index 0000000..badf06e
+--- /dev/null
++++ b/robodojo_runtime/gpu_binding.py
+@@ -0,0 +1,248 @@
++# Copyright 2026 The RPent Authors.
++#
++# Licensed under the Apache License, Version 2.0 (the "License");
++# you may not use this file except in compliance with the License.
++# You may obtain a copy of the License at
++#
++#     https://www.apache.org/licenses/LICENSE-2.0
++#
++# Unless required by applicable law or agreed to in writing, software
++# distributed under the License is distributed on an "AS IS" BASIS,
++# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
++# See the License for the specific language governing permissions and
++# limitations under the License.
++
++
++"""Bind a shared-world Isaac worker to its CUDA assignment before starting Kit."""
++
++from __future__ import annotations
++
++import ctypes
++import json
++import os
++import platform
++import re
++import stat
++import subprocess
++import sys
++from dataclasses import dataclass
++from pathlib import Path
++from uuid import UUID
++
++_GPU_UUID = re.compile(r"GPU-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
++_NVIDIA_INFO = Path("/proc/driver/nvidia/gpus")
++_DEV = Path("/dev")
++_READ_WRITE = (1 << 1) | (1 << 2)
++_MAKE_CHAR = 1 << 6
++
++
++@dataclass(frozen=True)
++class GPUIdentity:
++    pci: str
++    uuid: str
++
++
++def _cuda_device() -> GPUIdentity:
++    driver = ctypes.CDLL("libcuda.so.1")
++
++    def check(function, *args):
++        status = getattr(driver, function)(*args)
++        if status:
++            raise RuntimeError(f"{function} returned CUDA error {status}")
++
++    count, device = ctypes.c_int(), ctypes.c_int()
++    bus, raw_uuid = ctypes.create_string_buffer(32), (ctypes.c_ubyte * 16)()
++    check("cuInit", 0)
++    check("cuDeviceGetCount", ctypes.byref(count))
++    if count.value != 1:
++        raise RuntimeError(f"Expected one visible CUDA GPU, found {count.value}")
++    check("cuDeviceGet", ctypes.byref(device), 0)
++    check("cuDeviceGetPCIBusId", bus, len(bus), device)
++    check("cuDeviceGetUuid", ctypes.byref(raw_uuid), device)
++    return GPUIdentity(bus.value.decode().lower(), f"GPU-{UUID(bytes=bytes(raw_uuid))}")
++
++
++def _probe_cuda(selector: str | None) -> GPUIdentity:
++    # Use the allocator's original ordinal/order in a fresh process. CUDA
++    # enumeration opens device FDs, so the Isaac process initializes separately.
++    result = subprocess.run(
++        [sys.executable, "-I", "-S", str(Path(__file__).resolve())],
++        capture_output=True,
++        text=True,
++        timeout=15,
++        check=False,
++    )
++    if result.returncode:
++        raise RuntimeError(
++            f"Cannot resolve shared-world CUDA_VISIBLE_DEVICES={selector!r}: "
++            f"{result.stderr.strip()}"
++        )
++    return GPUIdentity(**json.loads(result.stdout))
++
++
++def _nvidia_info(pci: str) -> dict[str, str]:
++    info = (_NVIDIA_INFO / pci / "information").read_text().splitlines()
++    fields = {}
++    for line in info:
++        key, _, value = line.partition(":")
++        fields[key.strip()] = value.strip()
++    return fields
++
++
++def _nvml_pci(selector: str | None) -> str | None:
++    if not selector or not _GPU_UUID.fullmatch(selector):
++        return None
++    # Some hosts expose a different UUID through NVML and the Linux NVIDIA
++    # driver than through CUDA and Vulkan. Map the Linux/NVML UUID by PCI.
++    matches = [
++        gpu.name for gpu in _NVIDIA_INFO.iterdir()
++        if _nvidia_info(gpu.name).get("GPU UUID", "").lower() == selector.lower()
++    ]
++    if len(matches) > 1:
++        raise RuntimeError(f"Multiple NVIDIA PCI devices match {selector}")
++    return next(iter(matches), None)
++
++
++def _nvidia_icd() -> str:
++    configured = os.environ.get("VK_DRIVER_FILES") or os.environ.get("VK_ICD_FILENAMES", "")
++    defaults = ("/etc/vulkan/icd.d/nvidia_icd.json", "/usr/share/vulkan/icd.d/nvidia_icd.json")
++    for entry in (*configured.split(os.pathsep), *defaults):
++        if entry and (path := Path(entry)).is_file():
++            icd = json.loads(path.read_text()).get("ICD", {})
++            if "nvidia" in icd.get("library_path", "").lower():
++                return str(path.resolve())
++    raise RuntimeError("Shared-world Kit requires an NVIDIA Vulkan ICD manifest")
++
++
++def _gpu_nodes(pci: str) -> set[int]:
++    minor = int(_nvidia_info(pci)["Device Minor"])
++    node = _DEV / f"nvidia{minor}"
++    expected = os.makedev(195, minor)
++    if (info := node.stat()).st_rdev != expected or not stat.S_ISCHR(info.st_mode):
++        raise RuntimeError(f"{node} does not match the NVIDIA device for {pci}")
++    nodes = {expected}
++    for entry in (_DEV / "dri").glob("*"):
++        if (Path("/sys/class/drm") / entry.name / "device").resolve().name == pci:
++            info = entry.stat()
++            if stat.S_ISCHR(info.st_mode) and os.major(info.st_rdev) == 226:
++                nodes.add(info.st_rdev)
++    return nodes
++
++
++def _is_gpu_node(info: os.stat_result) -> bool:
++    if not stat.S_ISCHR(info.st_mode):
++        return False
++    major, minor = os.major(info.st_rdev), os.minor(info.st_rdev)
++    return major == 226 or (major == 195 and minor < 254)
++
++
++def _paths_for_filter(nodes: set[int]) -> tuple[list[Path], list[Path]]:
++    paths = [path for path in Path("/").iterdir() if path != _DEV]
++    paths.extend(path for path in _DEV.iterdir() if path.name != "dri")
++    paths.extend((_DEV / "dri").glob("*"))
++    allowed, denied = [], []
++    for path in paths:
++        info = path.lstat()
++        if _is_gpu_node(info) and info.st_rdev not in nodes:
++            denied.append(path)
++        elif stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISCHR(info.st_mode):
++            allowed.append(path)
++    return allowed, denied
++
++
++def _check_filter(nodes: set[int], denied: list[Path]) -> None:
++    for fd in Path("/proc/self/fd").iterdir():
++        try:
++            info = fd.stat()
++        except FileNotFoundError:
++            continue
++        if _is_gpu_node(info) and info.st_rdev not in nodes:
++            raise RuntimeError(f"Isaac worker inherited an off-assignment GPU descriptor {fd}")
++    for path in denied:
++        for mode in (os.O_RDONLY, os.O_RDWR):
++            try:
++                fd = os.open(path, mode | os.O_CLOEXEC)
++            except PermissionError:
++                continue
++            os.close(fd)
++            raise RuntimeError(f"Off-assignment GPU node remains accessible: {path}")
++
++
++def _restrict_device_opens(allowed: list[Path]) -> None:
++    if sys.platform != "linux" or platform.machine() not in {"x86_64", "aarch64"}:
++        raise RuntimeError("Shared-world Kit device isolation requires Linux Landlock")
++
++    class Ruleset(ctypes.Structure):
++        _fields_ = [("handled_access_fs", ctypes.c_uint64)]
++
++    class PathBeneath(ctypes.Structure):
++        _pack_ = 1
++        _fields_ = [("allowed_access", ctypes.c_uint64), ("parent_fd", ctypes.c_int32)]
++
++    libc = ctypes.CDLL(None, use_errno=True)
++    libc.syscall.restype = ctypes.c_long
++
++    def syscall(number, *args):
++        result = libc.syscall(number, *args)
++        if result < 0:
++            err = ctypes.get_errno()
++            raise OSError(err, f"Landlock syscall {number}: {os.strerror(err)}")
++        return result
++
++    # Landlock ABI 1 handles read/write opens and creation of character devices.
++    syscall(444, 0, 0, 1)
++    ruleset = Ruleset(_READ_WRITE | _MAKE_CHAR)
++    ruleset_fd = syscall(444, ctypes.byref(ruleset), ctypes.sizeof(ruleset), 0)
++    try:
++        for path in allowed:
++            fd = os.open(path, os.O_PATH | os.O_CLOEXEC | os.O_NOFOLLOW)
++            try:
++                rule = PathBeneath(_READ_WRITE, fd)
++                syscall(445, ruleset_fd, 1, ctypes.byref(rule), 0)
++            finally:
++                os.close(fd)
++        if libc.prctl(38, 1, 0, 0, 0) != 0:  # PR_SET_NO_NEW_PRIVS
++            err = ctypes.get_errno()
++            raise OSError(err, os.strerror(err))
++        syscall(446, ruleset_fd, 0)
++    finally:
++        os.close(ruleset_fd)
++
++
++def bind_shared_gpu(expected: GPUIdentity | None = None) -> GPUIdentity:
++    """Constrain the owned worker, or verify the warm candidate's inherited binding."""
++    icd = _nvidia_icd()
++    live = expected is None
++    if live:
++        selector = os.environ.get("CUDA_VISIBLE_DEVICES")
++        if selector is not None and not (
++            (selector.isascii() and selector.isdecimal()) or _GPU_UUID.fullmatch(selector)
++        ):
++            raise ValueError("shared_world requires one CUDA ordinal or full GPU UUID")
++        pci = _nvml_pci(selector)
++        if pci is None:
++            expected = _probe_cuda(selector)
++            pci = expected.pci
++    else:
++        pci = expected.pci
++    nodes = _gpu_nodes(pci)
++    allowed, denied = _paths_for_filter(nodes)
++    if live:
++        _restrict_device_opens(allowed)
++    _check_filter(nodes, denied)
++
++    # CUDA enumerates the remaining device as 0 after filtering. A CUDA UUID
++    # can differ from NVML's UUID, which PyTorch uses for its device count.
++    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
++    actual = _cuda_device()
++    if actual.pci != pci or (expected is not None and actual != expected):
++        raise RuntimeError(f"Expected shared-world GPU {expected or pci}, resolved {actual}")
++    os.environ["VK_DRIVER_FILES"] = icd
++    os.environ["VK_ICD_FILENAMES"] = icd
++    os.environ.pop("VK_ADD_DRIVER_FILES", None)
++    print(f"[RoboDojo GPU] pid={os.getpid()} CUDA local 0 {actual.pci} {actual.uuid}", flush=True)
++    return actual
++
++
++if __name__ == "__main__":
++    print(json.dumps(vars(_cuda_device())))
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..0855a46
+index 0000000..1646e14
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
 @@ -0,0 +1,410 @@
@@ -1225,12 +1499,12 @@ index 0000000..0855a46
 +    return bodies, robots, cameras
 +
 +
-+def _candidate_worker(connection, config, layouts, seeds):
++def _candidate_worker(connection, config, layouts, seeds, gpu):
 +    native = None
 +    try:
 +        # This process owns only the candidate and has sent its result before
 +        # Kit's fast shutdown exits the process.
-+        native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True)
++        native = NativeEnv(config, n_envs=len(seeds), fast_shutdown=True, gpu=gpu)
 +        _reset_validated(native.env, layouts, seeds)
 +        states = [
 +            (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])
@@ -1245,11 +1519,11 @@ index 0000000..0855a46
 +            native.close(False)
 +
 +
-+def _prepare_candidate(config, layouts, seeds):
++def _prepare_candidate(config, layouts, seeds, gpu):
 +    """Settle the requested episodes in a disposable stage before touching peers."""
 +    context = multiprocessing.get_context("spawn")
 +    parent, child = context.Pipe(duplex=False)
-+    process = context.Process(target=_candidate_worker, args=(child, config, layouts, seeds))
++    process = context.Process(target=_candidate_worker, args=(child, config, layouts, seeds, gpu))
 +    try:
 +        process.start()
 +    except BaseException:
@@ -1418,7 +1692,7 @@ index 0000000..0855a46
 +                raise
 +            self._usable = True
 +        else:
-+            states = _prepare_candidate(self.task_config, layouts, seeds)
++            states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
 +            self._usable = False
 +            self._apply_reset(lanes, layouts, seeds, states)
 +            self._usable = True
@@ -1609,6 +1883,150 @@ index 0000000..ee8948c
 +    assert not manager.control_queue[0].is_empty()
 +    assert not manager.control_queue[2].is_empty()
 +    assert manager.prev_control == [{"lane": 0}, {}, {"lane": 2}, {}]
+diff --git a/tests/test_gpu_binding.py b/tests/test_gpu_binding.py
+new file mode 100644
+index 0000000..61a31a8
+--- /dev/null
++++ b/tests/test_gpu_binding.py
+@@ -0,0 +1,138 @@
++import os
++import platform
++import subprocess
++import sys
++
++import pytest
++
++from robodojo_runtime import gpu_binding
++
++GPU = gpu_binding.GPUIdentity("0000:64:00.0", "GPU-e88f3f24-9bc9-b0d1-fdce-e9e2ffd9e253")
++NVML_UUID = "GPU-a00f574f-1eaa-4f1f-fdea-3e2c1dc164a5"
++
++
++@pytest.mark.parametrize("selector", ["", "3,4", "-1", "GPU-not-a-uuid"])
++def test_shared_binding_rejects_non_singleton_cuda_selector(monkeypatch, selector):
++    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", selector)
++    monkeypatch.setattr(gpu_binding, "_nvidia_icd", lambda: "/nvidia_icd.json")
++    with pytest.raises(ValueError, match="one CUDA ordinal or full GPU UUID"):
++        gpu_binding.bind_shared_gpu()
++
++
++@pytest.fixture
++def fake_gpu(monkeypatch, tmp_path):
++    gpu_dir = tmp_path / GPU.pci
++    gpu_dir.mkdir()
++    (gpu_dir / "information").write_text(f"GPU UUID: {NVML_UUID}\nDevice Minor: 3\n")
++    monkeypatch.setattr(gpu_binding, "_NVIDIA_INFO", tmp_path)
++    monkeypatch.setattr(gpu_binding, "_nvidia_icd", lambda: "/nvidia_icd.json")
++    monkeypatch.setenv("VK_DRIVER_FILES", "/original.json")
++    monkeypatch.setenv("VK_ICD_FILENAMES", "/original.json")
++
++    events = []
++
++    def select_probe(selector):
++        events.append(("probe", selector))
++        return GPU
++
++    def read_cuda():
++        events.append(("cuda", os.environ["CUDA_VISIBLE_DEVICES"]))
++        return GPU
++
++    def nodes(pci):
++        assert pci == GPU.pci
++        return {3}
++
++    monkeypatch.setattr(gpu_binding, "_gpu_nodes", nodes)
++    monkeypatch.setattr(gpu_binding, "_paths_for_filter", lambda nodes: (["assigned"], ["other"]))
++    monkeypatch.setattr(gpu_binding, "_probe_cuda", select_probe)
++    monkeypatch.setattr(gpu_binding, "_cuda_device", read_cuda)
++    monkeypatch.setattr(
++        gpu_binding, "_restrict_device_opens", lambda paths: events.append(("filter", paths))
++    )
++    monkeypatch.setattr(
++        gpu_binding, "_check_filter", lambda nodes, paths: events.append(("check", nodes, paths))
++    )
++    return events
++
++
++@pytest.mark.parametrize("selector", ["3", GPU.uuid, NVML_UUID])
++def test_live_binding_uses_original_assignment_and_resolves_filtered_local_zero(
++    monkeypatch, fake_gpu, selector,
++):
++    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", selector)
++    monkeypatch.setenv("VK_ADD_DRIVER_FILES", "/other_icd.json")
++
++    assert gpu_binding.bind_shared_gpu() == GPU
++
++    probe = [] if selector == NVML_UUID else [("probe", selector)]
++    assert fake_gpu == [
++        *probe, ("filter", ["assigned"]), ("check", {3}, ["other"]), ("cuda", "0"),
++    ]
++    assert os.environ["CUDA_VISIBLE_DEVICES"] == "0"
++    assert os.environ["VK_ICD_FILENAMES"] == os.environ["VK_DRIVER_FILES"] == "/nvidia_icd.json"
++    assert "VK_ADD_DRIVER_FILES" not in os.environ
++
++
++def test_candidate_verifies_inherited_filter_and_identity(monkeypatch, fake_gpu):
++    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "3")
++    assert gpu_binding.bind_shared_gpu(GPU) == GPU
++    assert fake_gpu == [("check", {3}, ["other"]), ("cuda", "0")]
++
++    wrong_gpu = gpu_binding.GPUIdentity("0000:61:00.0", GPU.uuid)
++    monkeypatch.setattr(gpu_binding, "_cuda_device", lambda: wrong_gpu)
++    with pytest.raises(RuntimeError, match="Expected shared-world GPU"):
++        gpu_binding.bind_shared_gpu(GPU)
++
++
++def test_landlock_filters_file_opens_in_child(tmp_path):
++    if sys.platform != "linux" or platform.machine() not in {"x86_64", "aarch64"}:
++        pytest.skip("Landlock syscall architecture unavailable")
++    allowed, denied = tmp_path / "allowed", tmp_path / "denied"
++    for path in (allowed, denied):
++        path.touch()
++    code = """
++import errno
++import os
++from pathlib import Path
++from runpy import run_path
++import sys
++
++restrict = run_path(sys.argv[1])["_restrict_device_opens"]
++allowed, denied = map(Path, sys.argv[2:])
++denied.read_text()
++try:
++    restrict([allowed])
++except OSError as error:
++    if error.errno in {errno.ENOSYS, errno.EOPNOTSUPP, errno.EPERM}:
++        sys.exit(77)
++    raise
++
++def verify():
++    allowed.write_text("ok")
++    assert allowed.read_text() == "ok"
++    for flags in (os.O_RDONLY, os.O_RDWR):
++        try:
++            os.close(os.open(denied, flags))
++        except PermissionError:
++            continue
++        raise AssertionError(f"Landlock permitted the excluded path with flags {flags}")
++
++verify()
++pid = os.fork()
++if pid == 0:
++    verify()
++    os._exit(0)
++assert os.waitpid(pid, 0) == (pid, 0)
++"""
++    run = subprocess.run(
++        [sys.executable, "-I", "-S", "-c", code, gpu_binding.__file__, allowed, denied],
++        capture_output=True,
++        text=True,
++        timeout=20,
++        check=False,
++    )
++    if run.returncode == 77:
++        pytest.skip("Landlock is unavailable to this process")
++    assert run.returncode == 0, run.stderr
++    denied.write_text("parent still has full access")
 diff --git a/tests/test_observation_lane_reset.py b/tests/test_observation_lane_reset.py
 new file mode 100644
 index 0000000..2291dde
@@ -1971,10 +2389,10 @@ index 0000000..d8cf5d3
 +    assert scene.layout_manager.get_layout_records(3, "Rigid") == records
 diff --git a/tests/test_shared_world.py b/tests/test_shared_world.py
 new file mode 100644
-index 0000000..315d040
+index 0000000..7d9f65a
 --- /dev/null
 +++ b/tests/test_shared_world.py
-@@ -0,0 +1,347 @@
+@@ -0,0 +1,350 @@
 +import multiprocessing
 +import threading
 +from types import SimpleNamespace
@@ -2192,8 +2610,9 @@ index 0000000..315d040
 +        if rejection == "layout":
 +            raise ValueError("unsupported bottle scale")
 +
-+    def prepare(config, layouts, seeds):
++    def prepare(config, layouts, seeds, gpu):
 +        assert layouts == seeds == [7, 5]
++        assert gpu is scene._gpu
 +        calls.append("candidate")
 +        raise RuntimeError("UnStableError")
 +
@@ -2209,6 +2628,7 @@ index 0000000..315d040
 +    scene._last_obs = [0, 1, 2, 3]
 +    scene.random = False
 +    scene.task_config = {}
++    scene._gpu = object()
 +    scene._fixtures = None
 +    monkeypatch.setattr(shared_world, "_validate_layouts", lambda layouts, fixtures: None)
 +    monkeypatch.setattr(shared_world, "_prepare_candidate", prepare)
@@ -2265,6 +2685,7 @@ index 0000000..315d040
 +    env.run_reward = noop
 +    world.random = False
 +    world.task_config = {}
++    world._gpu = None
 +    world._fixtures = None
 +    world._closed = False
 +    world._usable = True
