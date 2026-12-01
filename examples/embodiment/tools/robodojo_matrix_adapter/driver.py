@@ -1,0 +1,57 @@
+import os,time,json,threading,datetime,traceback,subprocess
+from pathlib import Path
+import ray
+from omegaconf import OmegaConf,open_dict
+from mock_ext import register
+register()
+from rlinf.config import validate_cfg
+from rlinf.scheduler import Cluster,Channel
+from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.workers.env.env_worker import EnvWorker
+from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+p=Path(os.environ['MOCK_OUTPUT']);cfg=OmegaConf.load('/dexmal-jingxinghui-data/operations/robodojo-shared-world-20261201/candidate-config-shared-v18.yaml')
+with open_dict(cfg):
+ cfg.env.train.task_config.shared_world=True;cfg.env.eval.task_config.shared_world=True
+ cfg.rollout.pipeline_stage_num=int(os.environ['MATRIX_WORLDS'])
+ cfg.env.train.total_num_envs=int(os.environ['MATRIX_TOTAL_ENVS'])
+ cfg.runner.logger.log_path=str(p);cfg.runner.per_worker_log_path=str(p/'worker-logs')
+cfg=validate_cfg(cfg);(p/'resolved-config.yaml').write_text(OmegaConf.to_yaml(cfg,resolve=True))
+start=time.monotonic();cluster=Cluster(cluster_cfg=cfg.cluster,distributed_log_dir=cfg.runner.per_worker_log_path);place=HybridComponentPlacement(cfg,cluster)
+roll=MultiStepRolloutWorker.create_group(cfg).launch(cluster,name=cfg.rollout.group_name,placement_strategy=place.get_strategy('rollout'))
+env=EnvWorker.create_group(cfg).launch(cluster,name=cfg.env.group_name,placement_strategy=place.get_strategy('env'))
+actor_chan=Channel.create('MockActor');env_chan=Channel.create('Env');roll_chan=Channel.create('Rollout');counts={};stop=threading.Event()
+def drain():
+ while not stop.is_set():
+  try:
+   item=actor_chan.get();k=type(item).__name__;counts[k]=counts.get(k,0)+1
+  except Exception as e:
+   print('SINK_ERROR',type(e).__name__,str(e),flush=True);break
+threading.Thread(target=drain,daemon=True).start();init=time.monotonic()
+try:
+ r=roll.init_worker();e=env.init_worker();r.wait();e.wait();start_resident=roll.matrix_resident().wait();ready=time.monotonic();print('MOCK_READY_SECONDS',ready-init,flush=True)
+ env.set_global_step(0).wait();roll.set_global_step(0).wait();run=time.monotonic()
+ eh=env.interact(input_channel=env_chan,rollout_channel=roll_chan,reward_channel=None);rh=roll.generate(input_channel=roll_chan,output_channel=env_chan,actor_channel=actor_chan)
+ env_results=eh.wait();rh.wait();end=time.monotonic();end_resident=roll.matrix_resident().wait();print('MOCK_ROLLOUT_SECONDS',end-run,'TOTAL_SINCE_DRIVER',end-start,'SINK_COUNTS',counts,flush=True)
+ def gpu_map():
+  data=subprocess.check_output(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader,nounits'],text=True)
+  return {int(a.strip()):b.strip() for a,b in (line.split(',') for line in data.splitlines() if line.strip())}
+ gpu_by_pid=gpu_map();starts={x['rank']:x for x in start_resident};ranks=[]
+ for item in end_resident:
+  before=starts[item['rank']];uuid=gpu_by_pid.get(item['pid'])
+  if not uuid or before['pid']!=item['pid'] or before['cuda_parameter_bytes']!=item['cuda_parameter_bytes'] or item['non_cuda_parameter_bytes'] or before['non_cuda_parameter_bytes']:
+   raise RuntimeError(f'residency changed or missing: {before} {item} uuid={uuid}')
+  ranks.append(dict(item,gpu_uuid=uuid,verified_start=True,verified_end=True,start=before))
+ if len(ranks)!=8 or len({x['gpu_uuid'] for x in ranks})!=8:raise RuntimeError('expected exactly one policy on each of eight GPUs')
+ (p/'resident.json').write_text(json.dumps({'ranks':ranks},indent=2))
+ records=[json.loads(line) for path in p.glob('chunk-*.jsonl') for line in path.read_text().splitlines()]
+ expected=8*int(os.environ['MATRIX_WORLDS'])*48
+ if len(records)!=expected or any(x['executed'] is None or x['horizon']!=50 or x['requested_lanes']!=int(os.environ['MATRIX_LANES']) for x in records):
+  raise RuntimeError(f'chunk instrumentation mismatch: {len(records)} vs {expected}')
+ executed=sum(x['executed'] for x in records);resets=sum(x['terminated']+x['truncated'] for x in records)
+ (p/'result.json').write_text(json.dumps({'initialization_seconds':ready-init,'rollout_seconds':end-run,'executed_steps':executed,'resets':resets,'chunk_batches':len(records),'total_seconds':end-start,'sink_counts':counts,'env_result_ranks':len(env_results)},indent=2))
+except BaseException:
+ traceback.print_exc();raise
+finally:
+ try:env.close_mock().wait()
+ except BaseException as x:print('CLOSE_ERROR',type(x).__name__,str(x),flush=True)
+ stop.set();ray.shutdown()
