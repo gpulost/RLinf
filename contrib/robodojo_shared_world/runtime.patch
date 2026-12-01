@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 2d2f2e5..f05546d 100644
+index 2d2f2e5..09eaaa0 100644
 --- a/README.md
 +++ b/README.md
-@@ -108,13 +108,80 @@ Observations include `full_image`, optional wrist images, flat `state`,
+@@ -108,13 +108,83 @@ Observations include `full_image`, optional wrist images, flat `state`,
  Step returns observations, chunk-total rewards, latched termination/truncation
  arrays of shape `(N,)`, and per-slot info dictionaries. It never auto-resets.
  
@@ -67,7 +67,7 @@ index 2d2f2e5..f05546d 100644
 +| `startup` | 600 | Live worker initialization and readiness reply |
 +| `call` | 120 | Ordinary RPCs such as `step`, `get_obs`, and `check_seeds` |
 +| `reset` | 900 | Full reset RPC, including candidate preparation, cleanup, and live restore |
-+| `candidate` | 600 | Candidate startup, settling, and snapshot transfer |
++| `candidate` | 600 | Total budget for candidate startup, settling, snapshot transfer, and any retry |
 +| `close` | 15 | Close acknowledgement and, separately, graceful Kit exit |
 +
 +The RPC deadline applies to sending the request and receiving the complete
@@ -79,6 +79,9 @@ index 2d2f2e5..f05546d 100644
 +tuning for slower hosts. Once a complete snapshot arrives, the candidate has
 +up to five seconds for graceful Kit exit. Forced cleanup uses a two-second
 +termination grace followed by up to three seconds for kill and reaping.
++If a candidate exhausts its bounded camera-readiness attempts, the runtime
++reaps it and tries one fresh candidate with the same layouts and seeds within
++the remaining candidate budget. Other candidate errors are not retried.
 +
 +`VectorEnv.close()` lets an idle worker acknowledge close before Kit teardown.
 +Close during an active call cancels the call and reaps the worker tree.
@@ -2081,16 +2084,20 @@ index a7d2463..82569cc 100644
          if self.n_envs == 1 and threading.current_thread() is not threading.main_thread():
 diff --git a/robodojo_runtime/camera_readiness.py b/robodojo_runtime/camera_readiness.py
 new file mode 100644
-index 0000000..8a1faea
+index 0000000..6f241b0
 --- /dev/null
 +++ b/robodojo_runtime/camera_readiness.py
-@@ -0,0 +1,115 @@
+@@ -0,0 +1,119 @@
 +"""Narrow detection and bounded retry for transient camera readiness."""
 +
 +import time
 +
 +
 +_FULL_APERTURE = (0.0, 0.0, 1.0, 1.0)
++
++
++class CandidateCameraTimeout(RuntimeError):
++    """Candidate-only camera readiness budget was exhausted."""
 +
 +
 +def restore_missing_full_aperture(settings, windows, *, target_present):
@@ -2198,7 +2205,7 @@ index 0000000..8a1faea
 +            return read()
 +        except not_ready as error:
 +            if attempt + 1 == attempts or time.monotonic() >= deadline:
-+                raise RuntimeError(f"Candidate camera was not ready after {attempt + 1} attempts: {error}") from error
++                raise CandidateCameraTimeout(f"Candidate camera was not ready after {attempt + 1} attempts: {error}") from error
 +            render()
 diff --git a/robodojo_runtime/gpu_binding.py b/robodojo_runtime/gpu_binding.py
 new file mode 100644
@@ -2568,10 +2575,10 @@ index 0000000..41b4e36
 +        raise RuntimeError(f"MDL binding mismatch for {prim_path}: expected {material_path}")
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..b84b2f6
+index 0000000..f5cc4f7
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
-@@ -0,0 +1,581 @@
+@@ -0,0 +1,613 @@
 +"""One Isaac scene with independent RoboDojo episode boundaries."""
 +
 +from copy import deepcopy
@@ -2600,6 +2607,7 @@ index 0000000..b84b2f6
 +    open_pidfd,
 +    shared_timeouts,
 +)
++from robodojo_runtime.camera_readiness import CandidateCameraTimeout
 +
 +_FIXTURE_KEYS = ("Geometry", "Room", "Table", "Ground", "Background")
 +_CAMERA_READY_TIMEOUT = 30
@@ -2686,9 +2694,11 @@ index 0000000..b84b2f6
 +            (_export_state(native.env, lane), native.env.obs_manager.instruction[lane])
 +            for lane in range(len(seeds))
 +        ]
-+        connection.send((True, states))
++        connection.send(("ok", states))
++    except CandidateCameraTimeout:
++        connection.send(("camera_timeout", traceback.format_exc()))
 +    except Exception:
-+        connection.send((False, traceback.format_exc()))
++        connection.send(("error", traceback.format_exc()))
 +    finally:
 +        connection.close()
 +        if native is not None:
@@ -2709,6 +2719,23 @@ index 0000000..b84b2f6
 +def _prepare_candidate(config, layouts, seeds, gpu):
 +    """Settle the requested episodes in a disposable stage before touching peers."""
 +    deadline = time.monotonic() + shared_timeouts(config)["candidate"]
++    for attempt in range(2):
++        if time.monotonic() >= deadline:
++            raise TimeoutError("Timed out preparing RoboDojo reset candidate")
++        status, result = _prepare_candidate_once(config, layouts, seeds, gpu, deadline)
++        if status == "ok":
++            return result
++        if status == "camera_timeout" and attempt == 0:
++            continue
++        if status == "camera_timeout":
++            raise CandidateCameraTimeout(result)
++        if status == "error":
++            raise RuntimeError(result)
++        raise RuntimeError(f"Unknown reset candidate status: {status!r}")
++
++
++def _prepare_candidate_once(config, layouts, seeds, gpu, deadline):
++    """Run and reap one candidate before returning any status to the caller."""
 +    context = multiprocessing.get_context("spawn")
 +    parent, child = socket.socketpair()
 +    with parent, child:
@@ -2719,15 +2746,14 @@ index 0000000..b84b2f6
 +        child.close()
 +        received = False
 +        pidfd = None
++        status = None
 +        try:
 +            pidfd = open_pidfd(process.pid)
 +            connection = FramedSocket(parent)
 +            connection.send((config, layouts, seeds, gpu), deadline)
-+            ok, result = connection.recv(deadline)
++            status, result = connection.recv(deadline)
 +            received = True
-+            if not ok:
-+                raise RuntimeError(result)
-+            return result
++            return status, result
 +        except TimeoutError as error:
 +            raise TimeoutError("Timed out preparing RoboDojo reset candidate") from error
 +        except (EOFError, OSError) as error:
@@ -2735,9 +2761,16 @@ index 0000000..b84b2f6
 +        finally:
 +            parent.close()
 +            try:
-+                finish_candidate(process, pidfd, received=received)
++                exitcode, forced = finish_candidate(process, pidfd, received=received)
++                if received and (forced or exitcode != 0):
++                    raise RuntimeError(
++                        f"Candidate did not close normally (exit={exitcode}, forced={forced})"
++                    )
 +            except Exception as error:
-+                raise _CandidateCleanupError("Could not reap RoboDojo reset candidate") from error
++                detail = f"; original candidate failure:\n{result}" if status in ("error", "camera_timeout") else ""
++                raise _CandidateCleanupError(
++                    f"Could not safely clean up RoboDojo reset candidate{detail}"
++                ) from error
 +
 +
 +def _restore_state(env, lane, state):
@@ -2984,10 +3017,14 @@ index 0000000..b84b2f6
 +        if not lanes:
 +            return
 +        env = self.env
++        pending_rngs = {}
 +        if self.random:
 +            inventory_size = len(env.seed_manager.seed_info)
-+            layout_ids = [self._layout_rngs[lane].randrange(inventory_size) for lane in lanes]
-+            seeds = [self._layout_rngs[lane].randrange(1_000_000_000) for lane in lanes]
++            for lane in lanes:
++                pending_rngs[lane] = random.Random()
++                pending_rngs[lane].setstate(self._layout_rngs[lane].getstate())
++            layout_ids = [pending_rngs[lane].randrange(inventory_size) for lane in lanes]
++            seeds = [pending_rngs[lane].randrange(1_000_000_000) for lane in lanes]
 +        else:
 +            layout_ids = seeds
 +        layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
@@ -3003,6 +3040,8 @@ index 0000000..b84b2f6
 +            raise
 +        self._usable = False
 +        self._apply_reset(lanes, layouts, seeds, states)
++        for lane, rng in pending_rngs.items():
++            self._layout_rngs[lane].setstate(rng.getstate())
 +        self._usable = True
 +        self._fixtures = fixtures
 +        for lane in lanes:
@@ -3155,10 +3194,10 @@ index 0000000..b84b2f6
 +        ]
 diff --git a/robodojo_runtime/worker_lifecycle.py b/robodojo_runtime/worker_lifecycle.py
 new file mode 100644
-index 0000000..0a6d5fc
+index 0000000..e67d2b9
 --- /dev/null
 +++ b/robodojo_runtime/worker_lifecycle.py
-@@ -0,0 +1,468 @@
+@@ -0,0 +1,469 @@
 +# Copyright 2026 The RPent Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -3466,10 +3505,11 @@ index 0000000..0a6d5fc
 +def finish_candidate(process, pidfd, *, received):
 +    """Reap the disposable process before accepting its snapshot or reporting failure."""
 +    if pidfd is None:  # Startup input has yet to reach the candidate.
-+        _reap_gated_process(process)
-+        return
++        return _reap_gated_process(process), False
 +    try:
++        forced = False
 +        if not wait([pidfd], timeout=_CANDIDATE_CLOSE if received else 0):
++            forced = True
 +            if received:
 +                logger.warning(
 +                    "Terminating RoboDojo reset candidate %s after Kit close timeout", process.pid
@@ -3477,7 +3517,7 @@ index 0000000..0a6d5fc
 +            _signal_pidfd(pidfd, signal.SIGTERM)
 +            if not wait([pidfd], timeout=_TERMINATE_GRACE):
 +                _signal_pidfd(pidfd, signal.SIGKILL)
-+        _reap(process, pidfd, time.monotonic() + _KILL_GRACE)
++        return _reap(process, pidfd, time.monotonic() + _KILL_GRACE), forced
 +    finally:
 +        os.close(pidfd)
 +
@@ -5094,10 +5134,10 @@ index 0000000..f775af3
 +            assert table.IsCollisionEnabled(group.GetPath(), other.GetPath()) == (lane == other_lane)
 diff --git a/tests/test_shared_world.py b/tests/test_shared_world.py
 new file mode 100644
-index 0000000..2ffc3e6
+index 0000000..2d730f5
 --- /dev/null
 +++ b/tests/test_shared_world.py
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,676 @@
 +import multiprocessing
 +import threading
 +from types import SimpleNamespace
@@ -5106,6 +5146,20 @@ index 0000000..2ffc3e6
 +import pytest
 +
 +from robodojo_runtime import bridge, shared_world
++
++
++def test_camera_retry_respects_one_shared_candidate_deadline(monkeypatch):
++    ticks = iter([100.0, 100.0, 111.0])
++    monkeypatch.setattr(shared_world, "time", SimpleNamespace(monotonic=lambda: next(ticks)))
++    calls = []
++    def once(config, layouts, seeds, gpu, deadline):
++        calls.append((layouts, seeds, deadline))
++        return "camera_timeout", "test"
++    monkeypatch.setattr(shared_world, "_prepare_candidate_once", once)
++    layouts, seeds = ["layout"], [42]
++    with pytest.raises(TimeoutError, match="Timed out preparing"):
++        shared_world._prepare_candidate({"shared_world_timeouts": {"candidate": 10}}, layouts, seeds, None)
++    assert calls == [(layouts, seeds, 110.0)]
 +
 +
 +def test_shared_vector_routes_global_seeds_and_dictionary_actions(monkeypatch):
@@ -5191,7 +5245,7 @@ index 0000000..2ffc3e6
 +    assert calls == [
 +        (4, True, True),
 +        (2, True, False),
-+        (True, [(0, "reset"), (1, "reset")]),
++        ("ok", [(0, "reset"), (1, "reset")]),
 +        "disconnect",
 +        "close",
 +    ]
@@ -5762,10 +5816,10 @@ index 0000000..2ffc3e6
 +        shared_world.SharedWorld({"headless": False}, 4)
 diff --git a/tests/test_worker_lifecycle.py b/tests/test_worker_lifecycle.py
 new file mode 100644
-index 0000000..220856b
+index 0000000..dfebb4a
 --- /dev/null
 +++ b/tests/test_worker_lifecycle.py
-@@ -0,0 +1,660 @@
+@@ -0,0 +1,748 @@
 +# Copyright 2026 The RPent Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -5785,6 +5839,7 @@ index 0000000..220856b
 +import ctypes
 +import multiprocessing
 +import os
++import random
 +import signal
 +import socket
 +import struct
@@ -6030,7 +6085,9 @@ index 0000000..220856b
 +            signal.signal(signal.SIGTERM, record_termination)
 +
 +        self.task_config = config
-+        self.random = self._closed = False
++        self.random = config.get("test_random", False)
++        self._closed = False
++        self._layout_rngs = [random.Random(1000 + lane) for lane in range(n_envs)]
 +        self._usable = True
 +        self._fixtures = self._gpu = None
 +        self._initialized = [True] * n_envs
@@ -6041,7 +6098,7 @@ index 0000000..220856b
 +        self.env = SimpleNamespace(
 +            sim=object(),
 +            num_envs=n_envs,
-+            seed_manager=SimpleNamespace(get_seed_scene_info=_layout),
++            seed_manager=SimpleNamespace(get_seed_scene_info=_layout, seed_info=list(range(10))),
 +            scene_manager=SimpleNamespace(validate_shared_rigid_layouts=lambda *_: None),
 +        )
 +
@@ -6060,10 +6117,17 @@ index 0000000..220856b
 +            self.observations[lane] = seed
 +
 +    def get_obs(self):
++        self._require_usable()
 +        if self.hang == "call":
 +            (self.directory / "call-started").touch()
 +            _block()
 +        return self.observations
++
++    def rng_snapshot(self):
++        return [rng.getstate() for rng in self._layout_rngs]
++
++    def set_retry_mode(self, mode):
++        self.task_config["test_camera_retry"] = mode
 +
 +    def close(self, clear_cache):
 +        if self.hang == "close":
@@ -6077,7 +6141,8 @@ index 0000000..220856b
 +        self.env = SimpleNamespace(config=config, obs_manager=SimpleNamespace())
 +
 +    def close(self, clear_cache):
-+        pass
++        if self.env.config.get("test_camera_retry") in ("close_error", "success_close_error", "ordinary_close_error"):
++            raise ValueError("injected candidate close failure")
 +
 +
 +def _settle_candidate(env, layouts, seeds):
@@ -6087,6 +6152,19 @@ index 0000000..220856b
 +    if hanging:
 +        signal.signal(signal.SIGTERM, signal.SIG_IGN)
 +    _record_process(directory / f"candidate-{seed}.pid", os.getpid())
++    mode = env.config.get("test_camera_retry")
++    if mode:
++        from robodojo_runtime.camera_readiness import CandidateCameraTimeout
++        previous = sorted(directory.glob("camera-attempt-*.pid"))
++        if previous:
++            _assert_reaped(_read_process(previous[-1]))
++        _record_process(directory / f"camera-attempt-{len(previous)}.pid", os.getpid())
++        if mode == "unrelated":
++            raise RuntimeError("Candidate camera was not ready after 20 attempts")
++        if mode == "ordinary_close_error":
++            raise ValueError("original candidate failure")
++        if mode in ("always", "close_error") or (mode == "once" and not previous):
++            raise CandidateCameraTimeout("test structured timeout")
 +    if hanging:
 +        _block()
 +    time.sleep(env.config.get("test_candidate_delay", 0))
@@ -6202,6 +6280,63 @@ index 0000000..220856b
 +    finally:
 +        env.close(False)
 +    _assert_reaped(_read_process(directory / "live.pid"))
++
++
++def _camera_retry(directory, mode):
++    config = _config(directory, test_camera_retry=mode, timeouts={"reset": 12, "candidate": 10})
++    env = _create(config)
++    try:
++        if mode == "once":
++            env.reset(env_idx=[1], env_seeds=[0, 7])
++            assert env.env_seeds == [0, 7]
++            assert env.get_obs() == [0, 7]
++            assert len(list(directory.glob("camera-attempt-*.pid"))) == 2
++        else:
++            with pytest.raises(RuntimeError, match="structured timeout" if mode == "always" else "not ready"):
++                env.reset(env_idx=[1], env_seeds=[0, 7])
++            assert env.env_seeds == [0, 0]
++            assert env.get_obs() == [0, 0]
++            assert len(list(directory.glob("camera-attempt-*.pid"))) == (2 if mode == "always" else 1)
++    finally:
++        env.close(False)
++
++
++def _random_camera_failure_is_transactional(directory):
++    config = _config(directory, test_random=True, test_camera_retry="always", timeouts={"reset": 12, "candidate": 10})
++    env = _create(config)
++    try:
++        before = env._shared.call("rng_snapshot")
++        with pytest.raises(RuntimeError, match="structured timeout"):
++            env.reset(env_idx=[1], env_seeds=[0, 7])
++        assert env._shared.call("rng_snapshot") == before
++        assert env.get_obs() == [0, 0]
++        expected = random.Random()
++        expected.setstate(before[1])
++        expected.randrange(10)
++        selected_seed = expected.randrange(1_000_000_000)
++        env._shared.call("set_retry_mode", "success")
++        env.reset(env_idx=[1], env_seeds=[0, 7])
++        after = env._shared.call("rng_snapshot")
++        assert after[0] == before[0] and after[1] == expected.getstate()
++        assert env.get_obs() == [0, selected_seed]
++    finally:
++        env.close(False)
++
++
++def _candidate_with_close_error(directory, mode):
++    env = _create(_config(directory, test_camera_retry=mode, timeouts={"reset": 12, "candidate": 10}))
++    try:
++        with pytest.raises(RuntimeError, match="Could not safely clean up RoboDojo reset candidate") as exc:
++            env.reset(env_idx=[1], env_seeds=[0, 7])
++        if mode == "ordinary_close_error":
++            assert "original candidate failure" in str(exc.value)
++        if mode == "close_error":
++            assert "test structured timeout" in str(exc.value)
++        assert len(list(directory.glob("camera-attempt-*.pid"))) == 1
++        with pytest.raises(RuntimeError, match="needs to be recreated"):
++            env.get_obs()
++    finally:
++        env.close(False)
 +
 +
 +def _candidate_timeout(directory):
@@ -6397,6 +6532,13 @@ index 0000000..220856b
 +        pytest.param(_call_timeout, ("partial_reply",), id="partial-reply-timeout"),
 +        pytest.param(_call_timeout, ("blocked_request",), id="blocked-request-timeout"),
 +        pytest.param(_slow_reset, (), id="slow-reset"),
++        pytest.param(_camera_retry, ("once",), id="camera-timeout-retry"),
++        pytest.param(_camera_retry, ("always",), id="camera-retry-exhausted"),
++        pytest.param(_camera_retry, ("unrelated",), id="camera-like-error-not-retried"),
++        pytest.param(_random_camera_failure_is_transactional, (), id="random-camera-failure-transaction"),
++        pytest.param(_candidate_with_close_error, ("close_error",), id="camera-timeout-close-error"),
++        pytest.param(_candidate_with_close_error, ("success_close_error",), id="success-close-error"),
++        pytest.param(_candidate_with_close_error, ("ordinary_close_error",), id="ordinary-error-and-close-error"),
 +        pytest.param(_candidate_timeout, (), id="candidate-timeout"),
 +        pytest.param(_reset_timeout, (), id="reset-timeout"),
 +        pytest.param(_unexpected_live_exit, (), id="live-exits-with-active-candidate"),
