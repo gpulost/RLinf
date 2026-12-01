@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 2d2f2e5..766b9c5 100644
+index 2d2f2e5..def5d0d 100644
 --- a/README.md
 +++ b/README.md
-@@ -108,13 +108,75 @@ Observations include `full_image`, optional wrist images, flat `state`,
+@@ -108,13 +108,78 @@ Observations include `full_image`, optional wrist images, flat `state`,
  Step returns observations, chunk-total rewards, latched termination/truncation
  arrays of shape `(N,)`, and per-slot info dictionaries. It never auto-resets.
  
@@ -24,9 +24,12 @@ index 2d2f2e5..766b9c5 100644
 +reward state and terminal observation while shared physics continues. Once the world is running, reset
 +settles the requested layouts in a temporary Isaac process on the same GPU
 +then installs the selected lane states without advancing shared physics.
-+The live scene keeps a bounded pool of bottle assets per lane to preserve
-+PhysX views across resets. The reset process adds transient GPU memory and
-+startup time. Each shared worker requires Linux Landlock, the NVIDIA Vulkan ICD
++The live scene preallocates the ten official bottle models and static fixtures
++per lane before physics starts, preserving actor identities across resets.
++Inactive bottles are hidden and have simulation disabled. Shared mode requires
++`headless=True` and scene-query support disabled, because disabled actors can
++still be returned by scene queries. The reset process adds transient GPU memory
++and startup time. Each shared worker requires Linux Landlock, the NVIDIA Vulkan ICD
 +and one visible CUDA GPU. Set `CUDA_VISIBLE_DEVICES` to the allocator's single
 +ordinal or full GPU UUID on a multi-GPU host. Inside the spawned workers the CUDA
 +and Kit device indices are both 0. The reset process inherits the live worker's
@@ -634,7 +637,7 @@ index 8311c14..a800324 100644
 -        return desc
 +        return [self.get_one_description_for(env_idx) for env_idx in range(self.num_envs)]
 diff --git a/robodojo_runtime/_source/env/environment/task_env.py b/robodojo_runtime/_source/env/environment/task_env.py
-index 228ddc8..5474b58 100644
+index 228ddc8..0d5fa60 100644
 --- a/robodojo_runtime/_source/env/environment/task_env.py
 +++ b/robodojo_runtime/_source/env/environment/task_env.py
 @@ -8,7 +8,7 @@ from env.scene_manager.scene_manager import SceneManager
@@ -660,7 +663,16 @@ index 228ddc8..5474b58 100644
          )
  
      def _setup_scene(self, sim):
-@@ -93,8 +95,17 @@ class TaskEnv(BaseEnv):
+@@ -66,6 +68,8 @@ class TaskEnv(BaseEnv):
+ 
+     def _post_setup_scene(self, sim):
+         self.scene_manager.initialize(sim)
++        if getattr(self.scene_manager, "_shared_preallocate", False):
++            self.scene_manager.preallocate_before_play()
+         super()._post_setup_scene(sim)
+         self.camera_manager.initialize(sim)
+         self.capture_manager.initialize(sim)
+@@ -93,8 +97,17 @@ class TaskEnv(BaseEnv):
          self.robot_manager.control_robot(meta_control_list=meta_control_list)
  
      def close(self):
@@ -1087,10 +1099,10 @@ index a73dedc..3f76fe9 100644
                              visual_cfg = inst.get("visual")
                              if isinstance(visual_cfg, DictConfig):
 diff --git a/robodojo_runtime/_source/env/scene_manager/objects/rigid.py b/robodojo_runtime/_source/env/scene_manager/objects/rigid.py
-index 0a2f092..6470dc3 100644
+index 0a2f092..6e49698 100644
 --- a/robodojo_runtime/_source/env/scene_manager/objects/rigid.py
 +++ b/robodojo_runtime/_source/env/scene_manager/objects/rigid.py
-@@ -245,6 +245,46 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
+@@ -245,6 +245,48 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
          if self._default_angular_velocity is not None:
              self.set_angular_velocity(torch.tensor(self._default_angular_velocity))
  
@@ -1126,10 +1138,12 @@ index 0a2f092..6470dc3 100644
 +        self.set_world_pose(position=position)
 +        self._apply_default_velocities()
 +        self._rigid_prim_view.disable_gravities()
++        self._rigid_prim_view.disable_rigid_body_physics()
 +        UsdGeom.Imageable(self.stage.GetPrimAtPath(self.prim_path)).MakeInvisible()
 +
 +    def activate_for_reset(self):
 +        """Restore pooled bottle visibility and gravity before state restore."""
++        self._rigid_prim_view.enable_rigid_body_physics()
 +        self._rigid_prim_view.enable_gravities()
 +        if self.visible:
 +            UsdGeom.Imageable(self.stage.GetPrimAtPath(self.prim_path)).MakeVisible()
@@ -1138,7 +1152,7 @@ index 0a2f092..6470dc3 100644
          self._rigid_prim_view.disable_gravities()
          self._geometry_prim_view.disable_collision()
 diff --git a/robodojo_runtime/_source/env/scene_manager/scene_manager.py b/robodojo_runtime/_source/env/scene_manager/scene_manager.py
-index 470619e..addca23 100644
+index 470619e..0ab52c5 100644
 --- a/robodojo_runtime/_source/env/scene_manager/scene_manager.py
 +++ b/robodojo_runtime/_source/env/scene_manager/scene_manager.py
 @@ -1,5 +1,6 @@
@@ -1157,7 +1171,102 @@ index 470619e..addca23 100644
          self._articulation_objects: List[Dict[str, ArticulationObject]] = [{} for _ in range(num_envs)]
          self._garment_objects: List[Dict[str, GarmentObject]] = [{} for _ in range(num_envs)]
          self._geometry_objects: List[Dict[str, GeometryObject]] = [{} for _ in range(num_envs)]
-@@ -191,6 +193,99 @@ class SceneManager:
+@@ -135,6 +137,94 @@ class SceneManager:
+ 
+         self.setup_scene = True
+ 
++    def preallocate_before_play(self):
++        """Build fixed fixtures, actors, and lane filters before PhysX starts."""
++        from pxr import PhysxSchema, Usd, UsdGeom, UsdPhysics
++
++        for lane in range(self.num_envs):
++            # CPU initialize deliberately defers rigid and geometry objects.
++            self.spawn_scene_objects(lane, exclude_types=["articulation"])
++            self.reload_ground(lane)
++            self.reload_room(lane)
++            self.reload_table(lane)
++            self._tables[lane].apply_saved_pose()
++            for obj in self._geometry_objects[lane].values():
++                obj.apply_saved_pose()
++            for obj in self._rigid_and_dynamic_objects[lane].values():
++                prim = self.stage.GetPrimAtPath(obj.prim_path)
++                UsdGeom.Imageable(prim).MakeInvisible()
++                UsdPhysics.RigidBodyAPI(prim).CreateStartsAsleepAttr(True)
++
++        colliders = []
++        for root in self.env_roots:
++            prim = self.stage.GetPrimAtPath(root)
++            if not prim.IsValid():
++                raise RuntimeError(f"Missing lane root {root}")
++            descendants = list(Usd.PrimRange(prim, Usd.TraverseInstanceProxies()))
++            colliders.append({p.GetPath() for p in descendants if p.HasAPI(UsdPhysics.CollisionAPI)})
++        # Static global colliders would bypass lane ownership. The supported
++        # task has none; reject unexpected topology rather than leak contacts.
++        global_shapes = [p.GetPath() for p in Usd.PrimRange(self.stage.GetPseudoRoot(),
++                                                            Usd.TraverseInstanceProxies())
++                         if p.HasAPI(UsdPhysics.CollisionAPI)
++                         and not any(str(p.GetPath()).startswith(root + "/") for root in self.env_roots)]
++        if global_shapes:
++            raise RuntimeError(f"Shared scene has unowned global colliders: {global_shapes}")
++        scenes = [p for p in self.stage.Traverse() if p.IsA(UsdPhysics.Scene)]
++        if len(scenes) != 1:
++            raise RuntimeError(f"Expected one physics scene, got {len(scenes)}")
++        # The private World owns this namespace. Rebuild it once before play;
++        # no group, actor, or shape is added or removed during warm reset.
++        self.stage.RemovePrim("/World/collisions")
++        UsdGeom.Scope.Define(self.stage, "/World/collisions")
++        PhysxSchema.PhysxSceneAPI.Apply(scenes[0]).CreateInvertCollisionGroupFilterAttr().Set(False)
++        groups = []
++        for lane, paths in enumerate(colliders):
++            group = UsdPhysics.CollisionGroup.Define(self.stage, f"/World/collisions/group{lane}")
++            collection = group.GetCollidersCollectionAPI()
++            collection.CreateExpansionRuleAttr().Set(Usd.Tokens.explicitOnly)
++            collection.CreateIncludesRel().SetTargets(sorted(paths, key=str))
++            query = collection.ComputeMembershipQuery()
++            actual = set(Usd.CollectionAPI.ComputeIncludedPaths(query, self.stage))
++            if actual != paths:
++                raise RuntimeError(f"Collision group membership mismatch in lane {lane}")
++            groups.append(group)
++        for group in groups:
++            group.CreateFilteredGroupsRel().SetTargets([other.GetPath() for other in groups
++                                                        if other.GetPath() != group.GetPath()])
++        table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(self.stage)
++        for lane, group in enumerate(groups):
++            for other_lane, other in enumerate(groups):
++                enabled = table.IsCollisionEnabled(group.GetPath(), other.GetPath())
++                if enabled != (lane == other_lane):
++                    raise RuntimeError(f"Unexpected collision group matrix {lane}, {other_lane}")
++
++    def initialize_shared_pool(self):
++        """Bind views once and disable parked actors without changing topology."""
++        for obj in self.pending_initialization:
++            obj.initialize()
++        self.pending_initialization.clear()
++        for lane in range(self.num_envs):
++            objects = self._rigid_and_dynamic_objects[lane]
++            pool = self._shared_rigid_pool[lane]
++            if len(objects) != 10:
++                raise RuntimeError(f"Expected ten preallocated bottles in lane {lane}, got {len(objects)}")
++            for obj in objects.values():
++                pool[(obj.model_name, obj.model_id)] = obj
++                obj.park_for_reset()
++            objects.clear()
++            # Pool actors are not active layout records.  In particular, lanes
++            # omitted from a first partial reset must expose no fake bottles.
++            manager = self.layout_manager
++            records = manager.object_records_by_type["Rigid"]
++            for record in records.layout_records_by_env[lane]:
++                manager.instance_type_by_env[lane].pop(record["inst_name"], None)
++            records.clear_env(lane)
++            idle_layout = deepcopy(manager.saved_layouts[lane])
++            idle_layout["Rigid"] = {"bottle": []}
++            manager.set_saved_layout(lane, idle_layout)
++            self.config[f"env{lane}"]["Rigid"] = {"bottle": []}
++
+     def post_init(self):
+         """Post-initialization logic.
+         Initialize objects created in the initialize() method here.
+@@ -191,6 +281,103 @@ class SceneManager:
              if self._tables[env_idx] is not None:
                  self._tables[env_idx].relocate_offscreen()
  
@@ -1192,6 +1301,8 @@ index 470619e..addca23 100644
 +                    if not isinstance(reference, str) or resolve_path(reference) != usd_path:
 +                        raise ValueError(f"Shared reset requires the catalog USD reference for {name}")
 +                    obj = pool.get((category, model))
++                    if getattr(self, "_shared_preallocate", False) and obj is None:
++                        raise RuntimeError(f"Missing preallocated shared rigid {(category, model)} in lane {env_id}")
 +                    if obj is not None:
 +                        config = DictConfig(record)
 +                        deep_resolve_paths(config)
@@ -1241,6 +1352,8 @@ index 470619e..addca23 100644
 +                    key = (category, record["category_idx"])
 +                    name = record["inst_name"]
 +                    if key not in pool:
++                        if getattr(self, "_shared_preallocate", False):
++                            raise RuntimeError(f"Missing preallocated shared rigid {key} in lane {env_id}")
 +                        self.spawn_category_objects(env_id, category, [record])
 +                        pool[key] = objects[name]
 +                    else:
@@ -2013,10 +2126,10 @@ index 0000000..badf06e
 +    print(json.dumps(vars(_cuda_device())))
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..5bb5f24
+index 0000000..5d6c643
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
-@@ -0,0 +1,554 @@
+@@ -0,0 +1,576 @@
 +"""One Isaac scene with independent RoboDojo episode boundaries."""
 +
 +from copy import deepcopy
@@ -2362,12 +2475,34 @@ index 0000000..5bb5f24
 +    return existing_fixtures
 +
 +
++def _prepare_shared_catalog(env, fixtures):
++    """Validate the full fixed pool before touching the live World or candidate."""
++    inventory = [env.seed_manager.get_seed_scene_info(index) for index in env.seed_manager.seed_info]
++    _validate_layouts(inventory, fixtures)
++    env.scene_manager.validate_shared_rigid_layouts([0] * len(inventory), inventory)
++    representatives = {}
++    signatures = {}
++    for layout in inventory:
++        for record in layout["Rigid"]["bottle"]:
++            model = record["category_idx"]
++            signature = tuple(deepcopy(record.get(key)) for key in ("type", "scale", "physics", "visual"))
++            if model in signatures and signatures[model] != signature:
++                raise ValueError(f"Shared bottle model {model} has inconsistent catalog properties")
++            signatures[model] = signature
++            representatives.setdefault(model, record)
++    if set(representatives) != _BOTTLE_MODELS:
++        raise ValueError("Shared bottle catalog is incomplete")
++    return representatives
++
++
 +class SharedWorld(NativeEnv):
 +    """Batch one control frame at a time and latch terminal lane observations."""
 +
 +    def __init__(self, config, n_envs, *, fast_shutdown=False):
 +        if threading.current_thread() is not threading.main_thread():
 +            raise RuntimeError("Isaac shared world must run on the main thread")
++        if not config.get("headless", True):
++            raise ValueError("shared_world requires headless mode because idle shapes remain visible to scene queries")
 +        if (
 +            config["task_name"] != "put_bottles_into_dustbin"
 +            or config.get("env_cfg_type", "arx_x5") != "arx_x5"
@@ -2411,32 +2546,18 @@ index 0000000..5bb5f24
 +        layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
 +        fixtures = _validate_layouts(layouts, self._fixtures)
 +        env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
++        if env.sim is None:
++            self._catalog = _prepare_shared_catalog(env, fixtures)
 +
-+        if env.sim is None and len(lanes) == env.num_envs:
-+            # The first full reset has no live peers and can settle in place.
-+            from utils.cluttered_generator import UnStableError
-+
-+            by_lane = dict(zip(lanes, zip(layouts, seeds)))
-+            ordered_layouts, ordered_seeds = zip(*(by_lane[i] for i in range(env.num_envs)))
-+            self._fixtures = fixtures
++        try:
++            states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
++        except _CandidateCleanupError:
 +            self._usable = False
-+            try:
-+                _reset_validated(env, ordered_layouts, list(ordered_seeds))
-+            except UnStableError:
-+                # Layout stability is checked after the saved fixture poses are applied.
-+                self._usable = True
-+                raise
-+            self._usable = True
-+        else:
-+            try:
-+                states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
-+            except _CandidateCleanupError:
-+                self._usable = False
-+                raise
-+            self._usable = False
-+            self._apply_reset(lanes, layouts, seeds, states)
-+            self._usable = True
-+            self._fixtures = fixtures
++            raise
++        self._usable = False
++        self._apply_reset(lanes, layouts, seeds, states)
++        self._usable = True
++        self._fixtures = fixtures
 +        for lane in lanes:
 +            self._initialized[lane] = True
 +            self._terminated[lane] = False
@@ -2454,14 +2575,28 @@ index 0000000..5bb5f24
 +        env.robot_manager.update_env_seeds(all_seeds)
 +        env.camera_manager.update_env_seeds(all_seeds)
 +        if env.sim is None:
++            # Every lane and model must exist before the first physics play.
++            representatives = self._catalog
++            for lane in range(env.num_envs):
++                pooled = deepcopy(layouts[0])
++                rows = []
++                for model, record in sorted(representatives.items()):
++                    record = deepcopy(record)
++                    record["label"] = f"pool{model}"
++                    record["default_pos"] = [0., 0., 1000. + model * 10.]
++                    rows.append(record)
++                pooled["Rigid"]["bottle"] = rows
++                scene.layout_manager.set_saved_layout(lane, pooled)
++            scene._shared_preallocate = True
 +            env.launch_sim(env.config)
++            if env.sim.sim.cfg.enable_scene_query_support:
++                raise RuntimeError("shared_world requires scene query support to be disabled")
++            scene.initialize_shared_pool()
 +            env.robot_manager.reset()
 +            env.capture_manager.reset()
 +            scene.setup_scene = False
 +
 +        scene.reload_selected_rigid(lanes, layouts)
-+        if self._fixtures is None:
-+            scene._setup_background()
 +        for lane, (state, instruction), seed in zip(lanes, states, seeds, strict=True):
 +            _restore_state(env, lane, state)
 +            env.obs_manager.instruction[lane] = instruction
@@ -3805,10 +3940,10 @@ index 0000000..8056919
 +    assert reward.get_reward() == [1.0] * 4
 diff --git a/tests/test_shared_rigid_pool.py b/tests/test_shared_rigid_pool.py
 new file mode 100644
-index 0000000..d8cf5d3
+index 0000000..f775af3
 --- /dev/null
 +++ b/tests/test_shared_rigid_pool.py
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,340 @@
 +from copy import deepcopy
 +import importlib.util
 +from itertools import product
@@ -3878,6 +4013,8 @@ index 0000000..d8cf5d3
 +            self._rigid_prim_view = SimpleNamespace(
 +                disable_gravities=lambda: setattr(self, "gravity", False),
 +                enable_gravities=lambda: setattr(self, "gravity", True),
++                disable_rigid_body_physics=lambda: setattr(self, "simulation", False),
++                enable_rigid_body_physics=lambda: setattr(self, "simulation", True),
 +            )
 +            self.gravity = True
 +            self.set_world_pose(np.add(translation, self.env_origin), orientation)
@@ -4041,12 +4178,118 @@ index 0000000..d8cf5d3
 +    assert scene.layout_manager.saved_layouts[0] is layout0
 +    assert scene.layout_manager.saved_layouts[3] is layout3
 +    assert scene.layout_manager.get_layout_records(3, "Rigid") == records
++
++
++def test_missing_preallocated_model_rejects_before_mutation(scene, monkeypatch):
++    original = bottle_layout([41, 60, 25, 22], 0)
++    requested = bottle_layout([5, 22, 50, 25], 1)
++    spawn_cold_bottles(scene, 3, original)
++    scene._shared_preallocate = True
++    records = list(scene.layout_manager.get_layout_records(3, "Rigid"))
++    objects = dict(scene._rigid_and_dynamic_objects[3])
++    def unexpected_spawn(*args, **kwargs):
++        raise AssertionError("live spawn attempted")
++    monkeypatch.setattr(scene, "spawn_category_objects", unexpected_spawn)
++    with pytest.raises(RuntimeError, match="Missing preallocated shared rigid"):
++        scene.reload_selected_rigid([3], [requested])
++    assert scene.layout_manager.get_layout_records(3, "Rigid") == records
++    assert scene._rigid_and_dynamic_objects[3] == objects
++
++
++def test_initialize_fixed_pool_disables_every_body(scene):
++    events = []
++    for lane in range(4):
++        rows = [{"inst_name": str(model), "label": f"pool{model}"} for model in range(10)]
++        scene.layout_manager.saved_layouts[lane] = {"Rigid": {"bottle": list(rows)}}
++        scene.config[f"env{lane}"] = {"Rigid": {"bottle": list(rows)}}
++        geometry = scene.layout_manager.object_records_by_type["Geometry"]
++        geometry.add_instance(lane, {"inst_name": "bin"}, {"fixture": True})
++        scene.layout_manager.instance_type_by_env[lane]["bin"] = "geometry"
++        for model in range(10):
++            obj = SimpleNamespace(
++                model_name="bottle", model_id=model,
++                initialize=lambda lane=lane, model=model: events.append(("initialize", lane, model)),
++                park_for_reset=lambda lane=lane, model=model: events.append(("park", lane, model)),
++            )
++            name = str(model)
++            scene._rigid_and_dynamic_objects[lane][name] = obj
++            records = scene.layout_manager.object_records_by_type["Rigid"]
++            records.add_instance(lane, {"inst_name": name, "label": f"pool{model}"}, {})
++            scene.layout_manager.instance_type_by_env[lane][name] = "rigid"
++            scene.pending_initialization.append(obj)
++    scene.initialize_shared_pool()
++    assert len(events) == 80
++    assert sum(event[0] == "initialize" for event in events) == 40
++    assert sum(event[0] == "park" for event in events) == 40
++    assert not scene.pending_initialization
++    assert all(len(pool) == 10 for pool in scene._shared_rigid_pool)
++    assert all(not objects for objects in scene._rigid_and_dynamic_objects)
++    assert all(not scene.layout_manager.get_layout_records(lane, "Rigid") for lane in range(4))
++    assert all(scene.layout_manager.instance_type_by_env[lane] == {"bin": "geometry"} for lane in range(4))
++    assert all(scene.layout_manager.get_layout_records(lane, "Geometry") == [{"inst_name": "bin"}]
++               for lane in range(4))
++    assert all(scene.layout_manager.object_records_by_type["Geometry"].metadata_by_env[lane]["bin"] == {"fixture": True}
++               for lane in range(4))
++    assert all(not scene.layout_manager.saved_layouts[lane]["Rigid"]["bottle"] for lane in range(4))
++    assert all(not scene.config[f"env{lane}"]["Rigid"]["bottle"] for lane in range(4))
++
++
++@pytest.fixture
++def real_usd_modules():
++    pytest.importorskip("pxr")
++    from pxr import Usd, UsdGeom, UsdPhysics
++    return Usd, UsdGeom, UsdPhysics
++
++
++@pytest.mark.parametrize("global_shape", [False, True])
++def test_preplay_groups_cover_lane_shapes_and_reject_global_colliders(real_usd_modules, scene, monkeypatch, global_shape):
++    Usd, UsdGeom, UsdPhysics = real_usd_modules
++    stage = Usd.Stage.CreateInMemory()
++    UsdPhysics.Scene.Define(stage, "/World/PhysicsScene")
++    if global_shape:
++        UsdPhysics.CollisionAPI.Apply(UsdGeom.Cube.Define(stage, "/World/extra").GetPrim())
++    expected = []
++    for lane in range(4):
++        root = UsdGeom.Xform.Define(stage, scene.env_roots[lane]).GetPrim()
++        cube = UsdGeom.Cube.Define(stage, f"{root.GetPath()}/table")
++        UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
++        expected.append(cube.GetPath())
++        scene._tables[lane] = SimpleNamespace(apply_saved_pose=lambda: None)
++    scene.stage = stage
++    for name in ("spawn_scene_objects", "reload_ground", "reload_room", "reload_table"):
++        monkeypatch.setattr(scene, name, lambda *args, **kwargs: None)
++    applied = []
++    class FakeAttr:
++        def Set(self, value):
++            applied.append(value)
++    class FakeSceneAPI:
++        @staticmethod
++        def Apply(prim):
++            return SimpleNamespace(CreateInvertCollisionGroupFilterAttr=lambda: FakeAttr())
++    pxr = sys.modules["pxr"]
++    monkeypatch.setattr(pxr, "Usd", Usd, raising=False)
++    monkeypatch.setattr(pxr, "UsdGeom", UsdGeom, raising=False)
++    monkeypatch.setattr(pxr, "UsdPhysics", UsdPhysics, raising=False)
++    monkeypatch.setattr(pxr, "PhysxSchema", SimpleNamespace(PhysxSceneAPI=FakeSceneAPI), raising=False)
++    if global_shape:
++        with pytest.raises(RuntimeError, match="unowned global colliders"):
++            scene.preallocate_before_play()
++        return
++    scene.preallocate_before_play()
++    assert applied == [False]
++    groups = [UsdPhysics.CollisionGroup.Get(stage, f"/World/collisions/group{i}") for i in range(4)]
++    table = UsdPhysics.CollisionGroup.ComputeCollisionGroupTable(stage)
++    for lane, group in enumerate(groups):
++        member = group.GetCollidersCollectionAPI().ComputeMembershipQuery()
++        assert set(Usd.CollectionAPI.ComputeIncludedPaths(member, stage)) == {expected[lane]}
++        for other_lane, other in enumerate(groups):
++            assert table.IsCollisionEnabled(group.GetPath(), other.GetPath()) == (lane == other_lane)
 diff --git a/tests/test_shared_world.py b/tests/test_shared_world.py
 new file mode 100644
-index 0000000..81a2291
+index 0000000..3a6e9ec
 --- /dev/null
 +++ b/tests/test_shared_world.py
-@@ -0,0 +1,647 @@
+@@ -0,0 +1,657 @@
 +import multiprocessing
 +import threading
 +from types import SimpleNamespace
@@ -4431,6 +4674,7 @@ index 0000000..81a2291
 +
 +@pytest.fixture
 +def cold_world(monkeypatch):
++    monkeypatch.setattr(shared_world, "_prepare_shared_catalog", lambda *args: {})
 +    monkeypatch.syspath_prepend(str(bridge.source_root()))
 +
 +    def noop(*args):
@@ -4480,53 +4724,34 @@ index 0000000..81a2291
 +    return world
 +
 +
-+def test_cold_reset_before_saved_poses_failure_requires_recreation(cold_world, monkeypatch):
-+    def fail_before_saved_poses():
-+        raise RuntimeError("failed before applying saved poses")
++def test_cold_reset_apply_failure_requires_recreation(cold_world, monkeypatch):
++    monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *args: [])
 +
-+    cold_world.env.setup_scene = fail_before_saved_poses
++    def fail(*args):
++        raise RuntimeError("failed while applying candidate")
++
++    monkeypatch.setattr(cold_world, "_apply_reset", fail)
++    with pytest.raises(RuntimeError, match="failed while applying candidate"):
++        cold_world.reset([1, 0], [3, 0])
++    assert cold_world._initialized == [False, False]
++    with pytest.raises(RuntimeError, match="needs to be recreated"):
++        cold_world.reset([1, 0], [3, 0])
++
++
++def test_cold_candidate_failure_allows_retry(cold_world, monkeypatch):
++    def fail(*args):
++        raise RuntimeError("candidate unstable")
++
++    monkeypatch.setattr(shared_world, "_prepare_candidate", fail)
++    with pytest.raises(RuntimeError, match="candidate unstable"):
++        cold_world.reset([1, 0], [3, 0])
++    assert cold_world._initialized == [False, False]
++    assert cold_world._fixtures is None
 +    monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *args: [])
 +    monkeypatch.setattr(cold_world, "_apply_reset", lambda *args: None)
-+
-+    with pytest.raises(RuntimeError, match="failed before applying saved poses"):
-+        cold_world.reset([1, 0], [3, 0])
-+    assert cold_world.env.fixture_poses == ["offscreen", "offscreen"]
-+    assert cold_world._initialized == [False, False]
-+
-+    with pytest.raises(RuntimeError, match="needs to be recreated"):
-+        cold_world.reset([1, 0], [3, 0])
-+    with pytest.raises(RuntimeError, match="needs to be recreated"):
-+        cold_world.get_obs()
-+    with pytest.raises(RuntimeError, match="needs to be recreated"):
-+        cold_world.step(None)
-+    assert cold_world._initialized == [False, False]
-+
-+
-+@pytest.mark.parametrize("all_unstable", [False, True])
-+def test_cold_reset_stability_rejection_allows_retry(cold_world, monkeypatch, all_unstable):
-+    from utils.cluttered_generator import UnStableError
-+
-+    def check_saved_layout():
-+        cold_world.env.fixture_poses = ["saved", "saved"]
-+        if all_unstable:
-+            raise UnStableError("All scene Unstable Error!")
-+        cold_world.env.success[1] = False
-+
-+    cold_world.env.setup_scene = check_saved_layout
-+    with pytest.raises(UnStableError):
-+        cold_world.reset([1, 0], [3, 0])
-+    assert cold_world._initialized == [False, False]
-+    assert cold_world._fixtures["Table"] == {"static": True}
-+
-+    def apply_candidate(lanes, layouts, seeds, states):
-+        assert lanes == [1, 0]
-+        assert seeds == [3, 0]
-+        assert cold_world.env.fixture_poses == ["saved", "saved"]
-+
-+    monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *args: [])
-+    monkeypatch.setattr(cold_world, "_apply_reset", apply_candidate)
 +    cold_world.reset([1, 0], [3, 0])
 +    assert cold_world._initialized == [True, True]
++
 +
 +def test_camera_retry_only_renders_without_advancing_physics(monkeypatch):
 +    import sys
@@ -4694,6 +4919,34 @@ index 0000000..81a2291
 +    assert calls == [("selected", "position", "orientation", True)]
 +    assert (selected.linear.value, selected.angular.value) == (3, 4)
 +    assert (peer.linear.value, peer.angular.value) == (3, 4)
++
++
++def test_catalog_rejects_unselected_model_change_before_live_work(monkeypatch):
++    from copy import deepcopy
++
++    fixtures = {"Geometry": {}, "Room": {}, "Table": {"static": True}, "Ground": {}, "Background": {}}
++    def layout(models):
++        return {**deepcopy(fixtures), "Rigid": {"bottle": [
++            {"label": f"bottle{i}", "category_idx": model, "scale": [1, 1, 1],
++             "physics": {"mass": 0.1}, "visual": {}}
++            for i, model in enumerate(models)
++        ]}}
++    inventory = [layout([0, 2, 5, 22]), layout([25, 41, 50, 55]), layout([0, 2, 59, 60])]
++    calls = []
++    scene = SimpleNamespace(validate_shared_rigid_layouts=lambda lanes, rows: calls.append((lanes, rows)))
++    env = SimpleNamespace(scene_manager=scene, seed_manager=SimpleNamespace(
++        seed_info=dict(enumerate(inventory)), get_seed_scene_info=inventory.__getitem__))
++    result = shared_world._prepare_shared_catalog(env, fixtures)
++    assert set(result) == shared_world._BOTTLE_MODELS
++    assert len(calls) == 1 and len(calls[0][1]) == 3
++    inventory[2]["Rigid"]["bottle"][0]["physics"]["mass"] = 0.2
++    with pytest.raises(ValueError, match="model 0.*inconsistent catalog"):
++        shared_world._prepare_shared_catalog(env, fixtures)
++
++
++def test_shared_pool_rejects_gui_before_launch():
++    with pytest.raises(ValueError, match="requires headless mode.*scene queries"):
++        shared_world.SharedWorld({"headless": False}, 4)
 diff --git a/tests/test_worker_lifecycle.py b/tests/test_worker_lifecycle.py
 new file mode 100644
 index 0000000..888a5a2
