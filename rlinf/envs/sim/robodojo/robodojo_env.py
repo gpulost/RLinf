@@ -594,7 +594,8 @@ class RoboDojoEnv(gym.Env):
         """Return observations and place aggregate results at chunk end.
 
         Video runs step one action at a time so the recording has a frame per
-        sim step. The reward and done flags stay the chunk totals.
+        sim step. The reward and done flags stay the chunk totals. Training
+        infos carry an execution mask when the runtime reports action counts.
         """
         if chunk_actions.ndim != 3 or chunk_actions.shape[1] == 0:
             raise ValueError("Chunk actions must have shape (N, positive horizon, A).")
@@ -705,9 +706,11 @@ class RoboDojoEnv(gym.Env):
         terminations[:, -1] = terminated
         truncations[:, -1] = truncated
         if executed_action_count is not None and not self.cfg.get("is_eval", False):
-            infos["valid_action_mask"] = valid_action_mask_from_counts(
+            executed_mask = valid_action_mask_from_counts(
                 executed_action_count, chunk_actions.shape[1]
             )
+            infos["executed_mask"] = executed_mask
+            infos["valid_action_mask"] = executed_mask
         if obs_list is None:
             obs_list = [obs]
         return (

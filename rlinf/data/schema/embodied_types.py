@@ -43,6 +43,7 @@ from rlinf.utils.nested_dict_process import (
     split_dict,
     stack_list_of_dict_tensor,
 )
+from rlinf.utils.torch_functionals import mask_action_logprobs
 
 # Source identity carried through the trajectory pipeline.
 
@@ -751,8 +752,8 @@ class TrajectoryStep:
 
         This is the single conversion boundary for policy statistics,
         environment boundaries, interventions, and optional transitions.
-        An execution mask requires logprobs shaped [B, C, ...]. Models receive
-        it in forward_inputs and must also mask their recomputed statistics.
+        An execution mask requires logprobs shaped [B, C, ...]. It is retained
+        in forward_inputs for the actor to mask recomputed statistics.
         """
         output = policy.output
         if output is None:
@@ -786,14 +787,7 @@ class TrajectoryStep:
         if env.transition.executed_mask is not None:
             mask = env.transition.executed_mask
             if step.prev_logprobs is not None:
-                if step.prev_logprobs.shape[:2] != mask.shape:
-                    raise ValueError(
-                        "executed_mask requires logprobs with matching [B, C, ...] dimensions."
-                    )
-                expanded_mask = mask.reshape(
-                    *mask.shape, *((1,) * (step.prev_logprobs.ndim - 2))
-                )
-                step.prev_logprobs = step.prev_logprobs.masked_fill(~expanded_mask, 0)
+                step.prev_logprobs = mask_action_logprobs(step.prev_logprobs, mask)
             step.forward_inputs["executed_mask"] = mask
         if env.transition.intervene_actions is not None:
             step.apply_interventions(

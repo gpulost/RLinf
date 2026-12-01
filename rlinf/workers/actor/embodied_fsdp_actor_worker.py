@@ -25,7 +25,11 @@ from torch import nn
 import rlinf.algorithms  # noqa: F401
 from rlinf.algorithms.expert import build_expert_model_config
 from rlinf.algorithms.registry import calculate_adv_and_returns, policy_loss
-from rlinf.algorithms.utils import compute_entropy_loss, safe_normalize
+from rlinf.algorithms.utils import (
+    compute_entropy_loss,
+    expand_to_target_dim,
+    safe_normalize,
+)
 from rlinf.config import SupportedModel
 from rlinf.data.schema.embodied_trajectory import RolloutGeometry
 from rlinf.data.schema.embodied_types import Trajectory, batch_format
@@ -63,6 +67,7 @@ from rlinf.utils.nested_dict_process import (
 from rlinf.utils.placement import (
     HybridComponentPlacement,
 )
+from rlinf.utils.torch_functionals import mask_action_logprobs
 from rlinf.utils.utils import (
     add_loss_weights,
     clear_memory,
@@ -807,6 +812,12 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             f"recomputed logprobs shape {recomputed_logprobs.shape} must match "
             f"rollout logprobs shape {rollout_logprobs.shape}."
         )
+        executed_mask = batch["forward_inputs"].get("executed_mask")
+        if executed_mask is not None:
+            rollout_logprobs = mask_action_logprobs(rollout_logprobs, executed_mask)
+            recomputed_logprobs = mask_action_logprobs(
+                recomputed_logprobs, executed_mask
+            )
         clear_memory()
 
         log_ratio = _reshape_recompute_logprob_gap(
@@ -815,13 +826,19 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         loss_mask = batch.get("loss_mask", None)
         mask = None
         if loss_mask is not None:
-            mask = loss_mask.bool()
-            while mask.ndim < log_ratio.ndim:
-                mask = mask.unsqueeze(-1)
-            mask = mask.expand_as(log_ratio)
+            mask = expand_to_target_dim(loss_mask.bool(), log_ratio.shape).expand_as(
+                log_ratio
+            )
+        if executed_mask is not None:
+            action_mask = expand_to_target_dim(
+                executed_mask, log_ratio.shape
+            ).expand_as(log_ratio)
+            mask = action_mask if mask is None else mask & action_mask
         joint_log_ratio = (
-            log_ratio if mask is None else log_ratio.masked_fill(~mask, 0)
-        ).sum(dim=(-2, -1))
+            (log_ratio if mask is None else log_ratio.masked_fill(~mask, 0))
+            .flatten(1)
+            .sum(dim=1)
+        )
         joint_gap = joint_log_ratio.abs().max().item()
         metrics = {
             "actor/rollout_train_logprob_gap": masked_mean(
@@ -1097,6 +1114,9 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             "logprobs": output_dict["logprobs"],
             "values": output_dict.get("values", None),
             "old_logprobs": prev_logprobs,
+            "executed_mask": forward_inputs.get("executed_mask")
+            if forward_inputs is not None
+            else None,
             "advantages": advantages,
             "returns": returns,
             "prev_values": prev_values,

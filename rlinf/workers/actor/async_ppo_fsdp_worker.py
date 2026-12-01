@@ -414,6 +414,7 @@ class AsyncPPOEmbodiedFSDPActor(EmbodiedFSDPActor):
                         "logprobs": out["logprobs"],
                         "values": out.get("values", None),
                         "old_logprobs": old_logprobs,
+                        "executed_mask": forward_inputs.get("executed_mask"),
                         "advantages": advantages,
                         "returns": returns,
                         "prev_values": proximal_values
