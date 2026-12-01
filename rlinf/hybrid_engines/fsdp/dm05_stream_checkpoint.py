@@ -126,7 +126,8 @@ def save(model,optimizer,scheduler,path,step):
  if len(set(hashes))!=1:
   detail=collective_call(lambda:{k:fingerprint(v) for k,v in state.items()},'divergence fingerprint')
   all_details=[None]*world;dist.all_gather_object(all_details,detail)
-  differences=[k for k in detail if len({d[k] for d in all_details})>1]
+  keys=set().union(*(d.keys() for d in all_details))
+  differences=sorted(k for k in keys if len({d.get(k) for d in all_details})>1)
   collective_call(lambda:(root/'divergence.json').write_text(json.dumps(dict(keys=differences,rank_fingerprints=all_details),indent=2)) if rank==0 else None,'divergence report')
   raise ValueError('NO_SHARD model replicas diverged: '+str(differences[:12]))
  model_receipt=collective_call(lambda:write_tensor_file(state,root/'model.pt') if rank==0 else None,'model write')
