@@ -14,6 +14,8 @@
 
 """Heterogeneous env modes, and the observations env workers send the policy."""
 
+import asyncio
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -336,11 +338,24 @@ def test_each_env_reports_its_own_metrics_beside_the_overall_ones():
     assert metrics["num_trajectories"] == 6
 
 
-def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
+@pytest.mark.parametrize(
+    ("env_type", "shared", "expected"),
+    [
+        ("maniskill", False, [(2, 2, 4), (2, 3, 4)]),
+        ("robolab", True, [(4, 1, 2)]),
+    ],
+)
+def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(
+    monkeypatch, env_type, shared, expected
+):
     created = []
 
     class Simulator:
-        def __init__(self, cfg, num_envs, seed_offset, total_num_processes, **_):
+        def __init__(self, cfg, num_envs, seed_offset, total_num_processes, **kwargs):
+            if shared:
+                assert kwargs["lanes_per_stage"] == 2
+            else:
+                assert "lanes_per_stage" not in kwargs
             created.append((cfg.env_type, num_envs, seed_offset, total_num_processes))
 
     requested = []
@@ -352,9 +367,14 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
     monkeypatch.setattr(env_worker_module, "get_env_cls", get_env_cls)
     mode_cfg = _hetero_mode(
         libero=_env("libero", 8),
-        maniskill=_env(
-            "maniskill", 8, override_cfgs=[{"scene": "first"}, {"scene": "second"}]
-        ),
+        **{
+            env_type: _env(
+                env_type,
+                8,
+                share_world_across_stages=shared,
+                override_cfgs=[{"scene": "first"}, {"scene": "second"}],
+            )
+        },
     )
     worker = object.__new__(EnvWorker)
     worker.cfg = OmegaConf.create({"env": {}})
@@ -362,7 +382,7 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
     worker._worker_info = None
     worker.use_reward_model = False
     worker.use_realworld_reward = False
-    # The last of 4 workers is the second of the 2 hosting ManiSkill.
+    # The last worker is rank one within the second environment.
     worker.train_assignment = EnvLayout(mode_cfg, 4, "env.train").assign(3)
     worker.eval_assignment = None
 
@@ -371,9 +391,9 @@ def test_env_worker_runs_its_env_on_the_workers_hosting_that_env(monkeypatch):
         worker.train_assignment, num_envs_per_stage=2, insert_delay=False
     )
 
-    assert requested == ["maniskill"]
-    assert created == [("maniskill", 2, 2, 4), ("maniskill", 2, 3, 4)]
-    assert mode_cfg.envs.maniskill.override_cfg.scene == "second"
+    assert requested == [env_type]
+    assert created == [(env_type, *params) for params in expected]
+    assert mode_cfg.envs[env_type].override_cfg.scene == "second"
 
 
 def test_config_gives_a_heterogeneous_mode_the_loop_fields_rollout_reads():
@@ -904,7 +924,387 @@ def test_robodojo_and_robolab_training_recipes_compose(
     assert samples % cfg.actor.global_batch_size == 0
 
 
-def test_robolab_chunk_exposes_terminal_data_and_execution_mask(monkeypatch):
+@pytest.mark.parametrize("mode", ["train", "eval"])
+def test_robolab_rejects_uneven_stage_batches(monkeypatch, mode):
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    monkeypatch.setenv("REPO_PATH", str(root))
+    with initialize_config_dir(
+        config_dir=str(root / "examples/embodiment/config"), version_base=None
+    ):
+        cfg = compose(config_name="robolab_banana_in_bowl_ppo_openpi_pi05")
+    OmegaConf.set_struct(cfg, False)
+    cfg.runner.val_check_interval = 1 if mode == "eval" else -1
+    cfg.rollout.pipeline_stage_num = 2
+    cfg.env[mode].total_num_envs = 10
+    cfg.env[mode].share_world_across_stages = True
+    monkeypatch.setattr("rlinf.config.Cluster", lambda: None)
+    placement = SimpleNamespace(get_world_size=lambda _: 2)
+    monkeypatch.setattr("rlinf.config.HybridComponentPlacement", lambda *_: placement)
+
+    with pytest.raises(AssertionError, match="divisible.*pipeline stages"):
+        validate_embodied_cfg(cfg)
+
+
+def test_shared_world_option_is_scoped_to_the_robolab_env():
+    mode_cfg = _hetero_mode(
+        libero=_env("libero", 4, share_world_across_stages=True),
+        robolab=_env("robolab", 4),
+    )
+    with pytest.raises(
+        ValueError, match=r"env.train.envs.libero.share_world_across_stages"
+    ):
+        resolve_env_mode_cfg(mode_cfg, "env.train", env_world_size=2)
+
+
+@pytest.fixture
+def robolab_pipeline_worker(monkeypatch):
+    """Run EnvWorker with a local transport and a deterministic physical environment."""
+    events = []
+    requests = []
+    worlds = []
+
+    class World:
+        def __init__(self, cfg, num_envs, **kwargs):
+            self.auto_reset = cfg.auto_reset
+            start = sum(len(world.rows) for world in worlds)
+            self.rows = torch.arange(start, start + num_envs)
+            self.num_envs = num_envs
+            worlds.append(self)
+
+        def obs(self, states):
+            return {
+                "states": states[:, None],
+                "task_descriptions": [f"task-{row}" for row in self.rows.tolist()],
+            }
+
+        def reset(self):
+            events.append(("reset", self.rows.tolist()))
+            return self.obs(self.rows), {}
+
+        def chunk_step(self, actions):
+            values = torch.as_tensor(actions[:, :, 0]).clone()
+            events.append(("step", values[:, 0].tolist()))
+            terms = torch.zeros_like(values, dtype=torch.bool)
+            terms[:, -1] = self.rows == 1
+            truncs = torch.zeros_like(terms)
+            valid = torch.ones_like(terms)
+            valid[self.rows == 1, -1] = False
+            last_states = values[:, -1]
+            done = terms.any(dim=1)
+            final_states = last_states
+            info = {"episode": {"return": values[:, 0]}}
+            if self.auto_reset:
+                info["valid_action_mask"] = valid
+            if self.auto_reset and done.any():
+                final_states = torch.where(done, -1, last_states)
+                info.update(
+                    _final_observation=done,
+                    final_observation=self.obs(last_states),
+                    final_info={"episode": info["episode"]},
+                )
+            # A video-enabled RoboLab chunk carries one image batch per frame
+            # and a full observation at the last frame, but only one info dict.
+            frames = [{"main_images": self.rows[:, None] + 20}, self.obs(final_states)]
+            return frames, values, terms, truncs, [info]
+
+        def update_reset_state_ids(self):
+            events.append(("finish", self.rows.tolist()))
+
+    def init_local_worker(worker):
+        worker._rank, worker._world_size = 0, 1
+        worker._worker_info, worker._group_name = None, "env"
+        worker._timer_metrics, worker._accelerator_type = {}, None
+
+    monkeypatch.setattr(env_worker_module.Worker, "__init__", init_local_worker)
+    monkeypatch.setattr(env_worker_module, "Cluster", lambda: None)
+    monkeypatch.setattr(env_worker_module, "HybridComponentPlacement", lambda *_: None)
+    monkeypatch.setattr(env_worker_module, "get_env_cls", lambda *_: World)
+
+    def build(shared, fail_stage=None, eval_only=False, batch_sizes=(2, 2)):
+        fields = {"share_world_across_stages": True} if shared else {}
+        mode = "eval" if eval_only else "train"
+        env = _env(
+            "robolab",
+            4,
+            max_steps_per_rollout_epoch=4 if eval_only else 2,
+            auto_reset=not eval_only,
+            **fields,
+        )
+        model = {"model_type": "openpi", "action_dim": 8, "num_action_chunks": 2}
+        cfg = OmegaConf.create(
+            {
+                "runner": {"only_eval": eval_only},
+                "algorithm": {"dagger": {"online_lerobot": {"enabled": True}}},
+                "actor": {"model": model},
+                "rollout": {
+                    "group_name": "rollout",
+                    "pipeline_stage_num": 2,
+                    "model": model,
+                },
+                "env": {mode: env},
+            }
+        )
+        worker = EnvWorker(cfg)
+        monkeypatch.setattr(worker, "broadcast", lambda *_, **__: None)
+        worker.init_worker()
+
+        def recv_from(*, route_key, **kwargs):
+            def receive():
+                events.append(("recv", route_key))
+                if route_key == fail_stage:
+                    raise RuntimeError("stage action unavailable")
+                start = 1 + sum(batch_sizes[:route_key])
+                rows = torch.arange(start, start + batch_sizes[route_key])
+                return rows[:, None, None].expand(-1, 2, 8).float()
+
+            async def async_receive():
+                return receive()
+
+            return SimpleNamespace(wait=receive, async_wait=async_receive)
+
+        def send_to(*, data, route_key, **kwargs):
+            requests.append((route_key, data))
+
+        monkeypatch.setattr(worker, "recv_from", recv_from)
+        monkeypatch.setattr(worker, "send_to", send_to)
+        return worker, events, requests
+
+    return build
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_robolab_pipeline_routes_actions_and_terminal_data(
+    robolab_pipeline_worker, shared
+):
+    worker, events, requests = robolab_pipeline_worker(shared)
+    metrics = asyncio.run(worker.interact(None, None, None))
+    if shared:
+        assert events == [
+            ("reset", [0, 1, 2, 3]),
+            ("recv", 0),
+            ("recv", 1),
+            ("step", [1, 2, 3, 4]),
+            ("finish", [0, 1, 2, 3]),
+        ]
+    else:
+        assert events == [
+            ("reset", [0, 1]),
+            ("reset", [2, 3]),
+            ("recv", 0),
+            ("step", [1, 2]),
+            ("recv", 1),
+            ("step", [3, 4]),
+            ("finish", [0, 1]),
+            ("finish", [2, 3]),
+        ]
+    assert [route for route, _ in requests] == [0, 1, 0, 1]
+    assert [request.obs["states"].flatten().tolist() for _, request in requests] == [
+        [0, 1],
+        [2, 3],
+        [1, -1],
+        [3, 4],
+    ]
+    for stage, request in requests[2:]:
+        (part,) = request.env_parts
+        assert part.sources[0].key.stage_id == stage
+        assert part.sources[0].size == 2
+        rows = [2 * stage, 2 * stage + 1]
+        assert request.obs["task_descriptions"] == [f"task-{row}" for row in rows]
+        assert part.transition.rewards[:, 0].tolist() == [row + 1 for row in rows]
+        assert part.transition.terminations[:, -1].tolist() == [
+            row == 1 for row in rows
+        ]
+        episode = part.transition.episode_data
+        assert episode["valid_action_mask"][:, -1].tolist() == [
+            row != 1 for row in rows
+        ]
+        assert episode["initial_observation"]["states"].flatten().tolist() == rows
+        image_frame, last_obs = episode["obs_list"]
+        assert image_frame["main_images"].flatten().tolist() == [
+            row + 20 for row in rows
+        ]
+        assert torch.equal(last_obs["states"], request.obs["states"])
+        if stage == 0:
+            assert part.next_obs["states"].flatten().tolist() == [1, 2]
+        else:
+            assert part.next_obs is None
+    assert metrics["return"].tolist() == [2]
+    assert "env_interact_step" in worker._timer_metrics
+
+
+@pytest.mark.parametrize("eval_only", [False, True])
+def test_robolab_shared_chunk_stops_stage_video_at_its_last_executed_action(
+    robolab_pipeline_worker, eval_only, monkeypatch
+):
+    from rlinf.data.schema.embodied_types import ActionPayload
+
+    worker, _, _ = robolab_pipeline_worker(shared=True, eval_only=eval_only)
+    (env,) = worker.eval_env_list if eval_only else worker.env_list
+    assignment = worker.eval_assignment if eval_only else worker.train_assignment
+    rows = torch.arange(4)
+    steps = torch.arange(4)
+
+    def chunk_step(actions):
+        values = torch.as_tensor(actions[:, :, 0])
+        assert torch.equal(values[:, 0], rows)
+        valid = steps[None, :] < torch.tensor([1, 2, 4, 4])[:, None]
+        frames = [{"main_images": rows + 10 * step} for step in steps[:-1]]
+        frames.append(
+            {
+                "states": rows + 100,
+                "active_mask": rows >= 2,
+                "main_images": rows + 30,
+                "wrist_images": rows + 40,
+            }
+        )
+        flags = torch.zeros_like(valid)
+        return frames, values, flags, flags, [{"valid_action_mask": valid}]
+
+    monkeypatch.setattr(env, "chunk_step", chunk_step)
+    actions = [
+        ActionPayload(actions=part[:, None, None].expand(-1, 4, 8).float())
+        for part in rows.split(2)
+    ]
+    batches = worker._shared_world_step(actions, env, assignment, 2)
+    frames_a = batches[0][2][0]
+    frames_b = batches[1][2][0]
+    assert len(frames_a) == 2
+    assert len(frames_b) == 4
+    assert torch.equal(frames_a[0]["main_images"], rows[:2])
+    assert torch.equal(frames_b[2]["main_images"], rows[2:] + 20)
+    for index, frames in enumerate((frames_a, frames_b)):
+        lanes = rows[index * 2 : (index + 1) * 2]
+        assert torch.equal(frames[-1]["states"], lanes + 100)
+        assert torch.equal(frames[-1]["active_mask"], lanes >= 2)
+        assert torch.equal(frames[-1]["main_images"], lanes + 30)
+        assert torch.equal(frames[-1]["wrist_images"], lanes + 40)
+
+
+def test_robolab_shared_eval_splits_observations_and_counts_newly_done(
+    robolab_pipeline_worker,
+):
+    worker, events, requests = robolab_pipeline_worker(shared=True, eval_only=True)
+    metrics = worker.evaluate(None, None)
+    assert events == [
+        ("reset", [0, 1, 2, 3]),
+        ("recv", 0),
+        ("recv", 1),
+        ("step", [1, 2, 3, 4]),
+        ("recv", 0),
+        ("recv", 1),
+        ("step", [1, 2, 3, 4]),
+        ("finish", [0, 1, 2, 3]),
+    ]
+    assert [stage for stage, _ in requests] == [0, 1, 0, 1]
+    assert [
+        request["obs"]["states"].flatten().tolist() for _, request in requests[2:]
+    ] == [
+        [1, 2],
+        [3, 4],
+    ]
+    assert all(request["final_obs"] is None for _, request in requests)
+    assert [done.tolist() for done in worker.eval_prev_done] == [
+        [False, True],
+        [False, False],
+    ]
+    assert metrics["return"].tolist() == [2]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "error", "match"),
+    [
+        ({"fail_stage": 1}, RuntimeError, "stage action unavailable"),
+        ({"batch_sizes": (1, 3)}, ValueError, r"received \[1, 3\]"),
+    ],
+)
+def test_robolab_shared_world_waits_for_both_action_routes(
+    robolab_pipeline_worker, kwargs, error, match
+):
+    worker, events, requests = robolab_pipeline_worker(shared=True, **kwargs)
+    with pytest.raises(error, match=match):
+        asyncio.run(worker.interact(None, None, None))
+    assert events == [("reset", [0, 1, 2, 3]), ("recv", 0), ("recv", 1)]
+    assert [route for route, _ in requests] == [0, 1]
+
+
+@pytest.mark.parametrize(
+    ("shared", "worlds", "subdir"),
+    [
+        (False, 2, ""),
+        (True, 1, ""),
+        (True, 2, "world-1"),
+    ],
+)
+def test_robolab_recording_path_per_shared_world(
+    monkeypatch, tmp_path, shared, worlds, subdir
+):
+    from rlinf.envs.sim.robolab import robolab_env
+
+    monkeypatch.setattr(robolab_env, "_resolve_robolab_dir", lambda: tmp_path)
+    settings = {}
+    monkeypatch.setattr(
+        robolab_env.RoboLabEnv,
+        "_start_process",
+        lambda self, root, cfg: settings.update(cfg),
+    )
+    cfg = OmegaConf.create(
+        _env(
+            "robolab",
+            8,
+            seed=37,
+            share_world_across_stages=shared,
+            init_params={"output_dir": str(tmp_path)},
+        )
+    )
+    env = robolab_env.RoboLabEnv(
+        cfg,
+        num_envs=8,
+        seed_offset=worlds - 1,
+        total_num_processes=worlds,
+        worker_info=None,
+        **({"lanes_per_stage": 4} if shared else {}),
+    )
+    assert settings.get("lanes_per_stage") == (4 if shared else None)
+    assert settings["output_dir"] == str(tmp_path / subdir)
+    assert env.seed == 37 + worlds - 1
+    env.close()
+
+
+def test_robolab_closes_world_and_app_if_recording_fails():
+    from unittest.mock import Mock
+
+    from rlinf.envs.sim.robolab.robolab_process import RoboLabProcess
+
+    cls = RoboLabProcess.__ray_metadata__.modified_class
+    proc = object.__new__(cls)
+    env, app = Mock(), Mock()
+    proc._closed, proc.env, proc.app, proc.logger = False, env, app, Mock()
+    proc._finish_episode = Mock(side_effect=OSError("recording failed"))
+    proc.close()
+    proc.close()
+    proc._finish_episode.assert_called_once_with()
+    env.close.assert_called_once_with()
+    app.close.assert_called_once_with()
+    assert proc.env is proc.app is None
+
+
+@pytest.mark.parametrize(
+    ("is_eval", "lanes_per_stage", "with_video", "has_mask"),
+    [
+        (False, None, False, True),
+        (True, None, True, False),
+        (True, 1, False, False),
+        (True, 1, True, True),
+    ],
+)
+def test_robolab_chunk_exposes_terminal_data_and_execution_mask(
+    monkeypatch, is_eval, lanes_per_stage, with_video, has_mask
+):
     from types import SimpleNamespace
 
     from rlinf.envs.sim.robolab.robolab_env import RoboLabEnv
@@ -921,7 +1321,10 @@ def test_robolab_chunk_exposes_terminal_data_and_execution_mask(monkeypatch):
     env = object.__new__(RoboLabEnv)
     env.num_envs = 2
     env._closed = True
-    env.cfg = OmegaConf.create({"video_cfg": {"save_video": False}, "is_eval": False})
+    env.cfg = OmegaConf.create(
+        {"video_cfg": {"save_video": with_video}, "is_eval": is_eval}
+    )
+    env.lanes_per_stage = lanes_per_stage
     terminal_obs = _robolab_obs(2)
     reset_obs = _robolab_obs(2)
     reset_obs["states"][0, 0] = 1
@@ -943,6 +1346,8 @@ def test_robolab_chunk_exposes_terminal_data_and_execution_mask(monkeypatch):
             "reward": np.array([0.5, 0], dtype=np.float32),
         },
     }
+    if with_video:
+        result["frames"] = np.stack([terminal_obs["main_images"]] * 3)
     # Simulate Ray Plasma read-only NumPy deserialization.
     for value in (
         result["final_mask"],
@@ -974,17 +1379,22 @@ def test_robolab_chunk_exposes_terminal_data_and_execution_mask(monkeypatch):
 
     assert not [w for w in caught if "not writable" in str(w.message)]
 
-    assert len(observations) == len(infos) == 1
+    assert len(infos) == len(observations) == (3 if with_video else 1)
+    assert all(info == {} for info in infos[:-1])
+    terminal_info = infos[-1]
     assert rewards.shape == terminations.shape == truncations.shape == (2, 3)
-    assert "executed_mask" not in infos[0]
-    assert infos[0]["valid_action_mask"].tolist() == [
-        [True, True, False],
-        [True, True, True],
-    ]
-    assert infos[0]["_final_observation"].tolist() == [True, False]
-    assert infos[0]["final_info"]["episode"]["return"].tolist() == [1, 0]
-    assert observations[0]["states"][0, 0].item() == 1
-    assert infos[0]["final_observation"]["states"][0, 0].item() == 0
+    assert "executed_mask" not in terminal_info
+    if has_mask:
+        assert terminal_info["valid_action_mask"].tolist() == [
+            [True, True, False],
+            [True, True, True],
+        ]
+    else:
+        assert "valid_action_mask" not in terminal_info
+    assert terminal_info["_final_observation"].tolist() == [True, False]
+    assert terminal_info["final_info"]["episode"]["return"].tolist() == [1, 0]
+    assert observations[-1]["states"][0, 0].item() == 1
+    assert terminal_info["final_observation"]["states"][0, 0].item() == 0
 
 
 def test_robolab_process_done_flags_and_partial_reset_contract():
@@ -1069,6 +1479,7 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
         proc.timeline = SimpleNamespace(is_playing=lambda: True)
         proc.kit_app = SimpleNamespace(update=lambda: None)
         proc.num_envs = 1
+        proc._init_stage_observations(1)
         proc.max_steps = max_steps
         proc.auto_reset = auto_reset
         proc.steps = np.zeros(1, dtype=np.int32)
@@ -1189,6 +1600,7 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
     multi_proc.timeline = SimpleNamespace(is_playing=lambda: True)
     multi_proc.kit_app = SimpleNamespace(update=lambda: None)
     multi_proc.num_envs = 2
+    multi_proc._init_stage_observations(2)
     multi_proc.max_steps = 4
     multi_proc.auto_reset = True
     multi_proc.steps = np.array([2, 0], dtype=np.int32)
@@ -1696,3 +2108,104 @@ def test_robodojo_and_robolab_reject_enable_offload(monkeypatch, config_name, en
         AssertionError, match=f"enable_offload must be false for {env_type}"
     ):
         validate_embodied_cfg(eval_offload_cfg)
+
+
+@pytest.mark.parametrize("auto_reset", [False, True])
+def test_robolab_stopped_stage_observations_while_peer_advances(auto_reset):
+    from rlinf.envs.sim.robolab.robolab_process import RoboLabProcess
+
+    class MovingWorld:
+        device = "cpu"
+        recorder_manager = None
+        max_episode_length = 100
+
+        def __init__(self):
+            self._frozen_envs = torch.zeros(4, dtype=torch.bool)
+            self._pre_step_frozen = self._frozen_envs.clone()
+            self.episode_length_buf = torch.zeros(4, dtype=torch.long)
+            self._env_results = {}
+            self._env_term_step = {}
+            self._has_stepped = True
+            self.clock = 0
+
+        @property
+        def active_env_ids(self):
+            return (~self._frozen_envs).nonzero().flatten().tolist()
+
+        def obs(self):
+            # Even an inactive lane's physical state changes on a shared clock.
+            x = self.episode_length_buf.float() + 10 * torch.arange(4)
+            camera = x[:, None, None, None].to(torch.uint8).expand(4, 2, 2, 3)
+            return {
+                "image_obs": {
+                    "over_shoulder_left_camera": camera,
+                    "wrist_cam": camera + 80,
+                },
+                "proprio_obs": {
+                    "arm_joint_pos": x[:, None].expand(4, 7),
+                    "gripper_pos": x[:, None],
+                },
+            }
+
+        def step(self, action):
+            self.clock += 1
+            self.episode_length_buf += 1
+            if self.clock == 1:
+                self._env_results[0] = True
+                self._env_term_step[0] = self.clock
+            return self.obs(), None, None, None, {}
+
+        def reset(self, seed=None, env_ids=None):
+            self.episode_length_buf[env_ids] = 0
+            return self.obs(), {}
+
+        def get_env_results(self):
+            return [
+                {
+                    "success": self._env_results.get(i),
+                    "step": self._env_term_step.get(i),
+                }
+                for i in range(4)
+            ]
+
+    process_cls = RoboLabProcess.__ray_metadata__.modified_class
+    actor = object.__new__(process_cls)
+    actor.num_envs = 4
+    actor._init_stage_observations(2)
+    actor.env = MovingWorld()
+    actor.auto_reset = auto_reset
+    actor.enable_subtask = False
+    actor.max_steps = 8
+    actor.prompt = "banana"
+    actor.timeline = SimpleNamespace(is_playing=lambda: True)
+    actor._image_tools = SimpleNamespace(resize_with_pad=lambda img, h, w: img)
+    actor.steps = np.array([5, 5, 0, 0], dtype=np.int32)
+    actor.env.episode_length_buf[:] = torch.from_numpy(actor.steps)
+    actor.finished = np.zeros(4, dtype=bool)
+    actor.success = np.zeros(4, dtype=np.float32)
+    actor.score = np.zeros(4, dtype=np.float32)
+    actor.episode_indices = np.arange(4)
+
+    result = actor.chunk_step(np.zeros((4, 4, 8)), collect_frames=True)
+    assert result["executed_steps"].tolist() == [1, 3, 4, 4]
+    assert actor.env.clock == 4
+    if auto_reset:
+        assert result["final_observation"]["states"][:, 0].tolist() == [6, 18, 24, 34]
+        assert result["observation"]["states"][:, 0].tolist() == [0, 10, 24, 34]
+        assert result["frames"][:, :, 0, 0, 0].tolist() == [
+            [6, 16, 21, 31],
+            [7, 17, 22, 32],
+            [8, 18, 23, 33],
+            [8, 18, 24, 34],
+        ]
+    else:
+        # The first stage keeps moving until *both* its lanes finish at substep 3.
+        assert result["observation"]["states"][:, 0].tolist() == [8, 18, 24, 34]
+        assert result["frames"][:, 0, 0, 0, 0].tolist() == [6, 7, 8, 8]
+        again = actor.chunk_step(np.zeros((4, 1, 8)), collect_frames=True)
+        assert again["observation"]["states"][:, 0].tolist() == [8, 18, 25, 35]
+        assert actor.render_camera("wrist_cam", 0)[0, 0, 0] == 88
+        assert actor.get_status()[1]["steps"] == 8
+        reset = actor.reset(env_ids=[1])
+        assert reset["states"][:, 0].tolist() == [8, 10, 25, 35]
+        assert actor.render_camera("over_shoulder_left_camera", 1)[0, 0, 0] == 10

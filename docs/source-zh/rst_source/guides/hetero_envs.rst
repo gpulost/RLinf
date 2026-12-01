@@ -189,6 +189,8 @@ OpenPI 三仿真器 PPO
 
 ``libero_robodojo_robolab_ppo_openpi_pi05`` 配置用 PPO 同时在三个仿真器上训练同一个 OpenPI π₀.₅ policy。三个环境分别使用各自的相机布局、状态维度、动作维度（7、14、8）和独立 Python 环境。
 
+使用多个 pipeline stage 时，可开启 ``env.train.envs.robolab.share_world_across_stages`` ，让每个 RoboLab worker 的各个 stage 合用一个 Isaac Sim 实例。批处理与重置方式见 :doc:`RoboLab 训练与评测 <../examples/embodied/robolab>` 。
+
 前置条件：
 
 - **硬件**：4 张 GPU（GPU 0–2 分别运行 LIBERO、RoboDojo 和 RoboLab 的 env worker，GPU 3 运行 actor 与 rollout）。

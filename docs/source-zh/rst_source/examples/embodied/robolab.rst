@@ -122,6 +122,19 @@ RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务�
            robolab_banana_in_bowl_ppo_openpi_pi05 \
            actor.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos
 
+      单个 env worker 可以让两个 stage 各推理 4 个环境，合用一个 Isaac Sim 实例运行 8 个环境。在 PPO 配方中设置以下字段。
+
+      .. code-block:: yaml
+
+         rollout:
+           pipeline_stage_num: 2
+         env:
+           train:
+             total_num_envs: 8
+             share_world_across_stages: true
+
+      默认每个 stage 启动一个 Isaac Sim 实例。开启共享后，worker 收齐两个 stage 的动作，再推进全部 8 个环境，并向每个 stage 返回各自的 4 条结果。每个环境独立计算奖励、记录终止观测并重置。World 数量改变会影响初始状态的采样顺序，同一 seed 也可能得到不同的轨迹。评测时可单独开启 ``env.eval.share_world_across_stages`` 。多个 RoboLab worker 启用共享时，各自在输出目录的 ``world-<rank>/`` 子目录中保存原生录制文件。
+
       或运行默认任务的独立评测（``BowlStackingLeftOnRightTask``，10 个回合）：
 
       .. code-block:: bash

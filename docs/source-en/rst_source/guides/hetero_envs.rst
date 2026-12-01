@@ -191,6 +191,8 @@ OpenPI PPO on LIBERO, RoboDojo, and RoboLab
 
 The ``libero_robodojo_robolab_ppo_openpi_pi05`` config trains one shared OpenPI π₀.₅ policy with PPO across three simulators with different camera layouts, state widths, action widths (7, 14, and 8), and Python environments.
 
+When using multiple pipeline stages, set ``env.train.envs.robolab.share_world_across_stages`` to share one Isaac Sim application across the stages on each RoboLab worker. See :doc:`the RoboLab recipe <../examples/embodied/robolab>` for the batching and reset behavior.
+
 Prerequisites:
 
 - **Hardware**: 4 GPUs (GPUs 0–2 host the LIBERO, RoboDojo, and RoboLab env workers; GPU 3 hosts actor and rollout).

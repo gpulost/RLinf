@@ -1353,6 +1353,14 @@ def resolve_env_mode_cfg(mode_cfg: DictConfig, path: str, env_world_size: int) -
     one value from the mode config as they do for a homogeneous mode.
     """
     layout = EnvLayout(mode_cfg, env_world_size, path)
+    for env_path, env_cfg in EnvLayout.env_cfgs(mode_cfg, path).items():
+        if (
+            env_cfg.get("share_world_across_stages", False)
+            and env_cfg.env_type != "robolab"
+        ):
+            raise ValueError(
+                f"{env_path}.share_world_across_stages requires a RoboLab environment"
+            )
     if not EnvLayout.is_heterogeneous(mode_cfg):
         return
     with open_dict(mode_cfg):
@@ -1583,7 +1591,7 @@ def validate_eval_env_cfg(
     assert cfg.env.eval.total_num_envs % env_world_size == 0, (
         "Total number of parallel environments for evaluation must be divisible by the number of environment processes"
     )
-    assert cfg.env.eval.total_num_envs % env_world_size % stage_num == 0, (
+    assert cfg.env.eval.total_num_envs % (env_world_size * stage_num) == 0, (
         "Total number of parallel environments for evaluation must be divisible by the number of environment processes and the number of pipeline stages"
     )
     assert cfg.env.eval.total_num_envs // env_world_size // stage_num > 0, (
@@ -2300,7 +2308,7 @@ def validate_embodied_cfg(cfg):
         assert cfg.env.train.total_num_envs % env_world_size == 0, (
             "Total number of parallel environments for training must be divisible by the number of environment processes"
         )
-        assert cfg.env.train.total_num_envs % env_world_size % stage_num == 0, (
+        assert cfg.env.train.total_num_envs % (env_world_size * stage_num) == 0, (
             "Total number of parallel environments for training must be divisible by the number of environment processes and the number of pipeline stages"
         )
         assert cfg.env.train.total_num_envs // env_world_size // stage_num > 0, (

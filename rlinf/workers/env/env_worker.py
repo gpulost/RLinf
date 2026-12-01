@@ -33,6 +33,8 @@ from rlinf.data.schema.embodied_types import (
     PolicyInput,
     TrajectoryKey,
     TrajectorySource,
+    merge_batch_values,
+    split_batch_value,
 )
 from rlinf.envs import SupportedEnvType, get_env_cls
 from rlinf.envs.action_utils import prepare_actions
@@ -377,15 +379,24 @@ class EnvWorker(Worker):
         env_cls = get_env_cls(env_cfg.env_type, env_cfg)
         env_list = []
 
-        for stage_id in range(self.stage_num):
+        world_count = (
+            1 if env_cfg.get("share_world_across_stages", False) else self.stage_num
+        )
+        lanes_per_world = num_envs_per_stage * (self.stage_num // world_count)
+        for world_id in range(world_count):
             # Seeds and reset-state shards are split among the workers hosting
             # this env, so it behaves as it would running alone on them.
             env = env_cls(
                 cfg=env_cfg,
-                num_envs=num_envs_per_stage,
-                seed_offset=assignment.rank * self.stage_num + stage_id,
-                total_num_processes=assignment.world_size * self.stage_num,
+                num_envs=lanes_per_world,
+                seed_offset=assignment.rank * world_count + world_id,
+                total_num_processes=assignment.world_size * world_count,
                 worker_info=self.worker_info,
+                **(
+                    {"lanes_per_stage": num_envs_per_stage}
+                    if world_count < self.stage_num
+                    else {}
+                ),
             )
             if insert_delay and self.cfg.env.get("delay_sampler", None):
                 env = InsertDelay(env, self.cfg.env.delay_sampler)
@@ -400,7 +411,7 @@ class EnvWorker(Worker):
                     env,
                     save_dir=env_cfg.data_collection.save_dir,
                     rank=self._rank,
-                    num_envs=num_envs_per_stage,
+                    num_envs=lanes_per_world,
                     export_format=getattr(
                         env_cfg.data_collection, "export_format", "pickle_episode"
                     ),
@@ -418,20 +429,42 @@ class EnvWorker(Worker):
             env_list.append(env)
         return env_list
 
+    def _reset_stages(self, envs: list, lanes_per_stage: int):
+        """Reset each physical environment once and yield its policy-stage batches."""
+        for env in envs:
+            env.is_start = True
+            obs, infos = env.reset()
+            yield from self._split_reset(obs, infos, len(envs), lanes_per_stage)
+
+    def _split_reset(self, obs, infos, world_count: int, lanes_per_stage: int):
+        if world_count == self.stage_num:
+            yield obs, infos
+        else:
+            sizes = [lanes_per_stage] * self.stage_num
+            yield from zip(
+                split_batch_value(obs, sizes), split_batch_value(infos, sizes)
+            )
+
     def _init_env(self):
-        for i in range(self.stage_num):
-            if self.enable_train:
+        for i in range(max(len(self.env_list), len(self.eval_env_list))):
+            if i < len(self.env_list):
+                env = self.env_list[i]
                 if self.train_assignment.cfg.auto_reset:
-                    extracted_obs, _ = self.env_list[i].reset()
-                    self.last_obs_list.append(extracted_obs)
-                    self.last_intervened_info_list.append((None, None))
+                    obs, info = env.reset()
+                    for stage_obs, _ in self._split_reset(
+                        obs, info, len(self.env_list), self.train_num_envs_per_stage
+                    ):
+                        self.last_obs_list.append(stage_obs)
+                        self.last_intervened_info_list.append((None, None))
                 if self.train_enable_offload and self.train_assignment.cfg.get(
                     "enable_init_offload", True
                 ):
-                    get_env_attr(self.env_list[i], "offload")()
-            if self.enable_eval:
-                if self.eval_enable_offload:
-                    get_env_attr(self.eval_env_list[i], "offload")()
+                    get_env_attr(env, "offload")()
+            if i < len(self.eval_env_list) and self.eval_enable_offload:
+                get_env_attr(self.eval_env_list[i], "offload")()
+
+    def _train_stage_env(self, stage_id: int):
+        return self.env_list[0] if len(self.env_list) == 1 else self.env_list[stage_id]
 
     async def _maybe_wait_env_delay(self, stage_id: int) -> None:
         """Wait out the delay ``InsertDelay`` sampled for this stage, if it is on.
@@ -439,7 +472,7 @@ class EnvWorker(Worker):
         The wrapper only samples the delay; waiting here keeps the emulated sensor
         latency off the event loop so co-scheduled coroutines keep running.
         """
-        env = self.env_list[stage_id]
+        env = self._train_stage_env(stage_id)
         if get_env_attr(env, "wait_delay") is None:
             return
         await env.wait_delay()
@@ -461,26 +494,34 @@ class EnvWorker(Worker):
         ``obs_list`` in the payload stays post-action. The caller snapshots the
         observation from before this chunk for LeRobot action pairing.
         """
+        exec_actions, actions = self._prepare_env_actions(
+            chunk_actions, self.train_assignment
+        )
+        result = self.env_list[stage_id].chunk_step(actions)
+        return self._train_step_output(exec_actions, result)
+
+    def _prepare_env_actions(self, raw_actions, assignment: EnvAssignment):
         exec_actions = prepare_actions(
-            raw_chunk_actions=chunk_actions["raw_actions"]
-            if isinstance(chunk_actions, dict)
-            else chunk_actions,
-            env_type=self.train_assignment.cfg.env_type,
+            raw_chunk_actions=raw_actions["raw_actions"]
+            if isinstance(raw_actions, dict)
+            else raw_actions,
+            env_type=assignment.cfg.env_type,
             model_type=self.model_cfg.model_type,
             num_action_chunks=self.model_cfg.num_action_chunks,
-            action_dim=self._env_action_dim(self.train_assignment.name),
+            action_dim=self._env_action_dim(assignment.name),
             policy=self.model_cfg.get("policy_setup", None),
-            wm_env_type=self.train_assignment.cfg.get("wm_env_type", None),
-            env_cfg=self.train_assignment.cfg,
+            wm_env_type=assignment.cfg.get("wm_env_type", None),
+            env_cfg=assignment.cfg,
         )
-        if isinstance(chunk_actions, dict):
-            chunk_actions["actions"] = exec_actions
-        else:
-            chunk_actions = exec_actions
-        env_info = {}
+        if isinstance(raw_actions, dict):
+            raw_actions["actions"] = exec_actions
+            return exec_actions, raw_actions
+        return exec_actions, exec_actions
 
+    def _train_step_output(self, exec_actions, result):
+        env_info = {}
         obs_list, chunk_rewards, chunk_terminations, chunk_truncations, infos_list = (
-            self.env_list[stage_id].chunk_step(chunk_actions)
+            result
         )
         extracted_obs = obs_list
         infos = infos_list
@@ -564,21 +605,13 @@ class EnvWorker(Worker):
         """
         This function is used to evaluate the environment.
         """
-        chunk_actions = prepare_actions(
-            raw_chunk_actions=raw_actions,
-            env_type=self.eval_assignment.cfg.env_type,
-            model_type=self.model_cfg.model_type,
-            num_action_chunks=self.model_cfg.num_action_chunks,
-            action_dim=self._env_action_dim(self.eval_assignment.name),
-            policy=self.model_cfg.get("policy_setup", None),
-            wm_env_type=self.eval_assignment.cfg.get("wm_env_type", None),
-            env_cfg=self.eval_assignment.cfg,
-        )
-        env_info = {}
+        _, actions = self._prepare_env_actions(raw_actions, self.eval_assignment)
+        result = self.eval_env_list[stage_id].chunk_step(actions)
+        return self._eval_step_output(stage_id, result)
 
-        obs_list, _, chunk_terminations, chunk_truncations, infos_list = (
-            self.eval_env_list[stage_id].chunk_step(chunk_actions)
-        )
+    def _eval_step_output(self, stage_id: int, result):
+        env_info = {}
+        obs_list, _, chunk_terminations, chunk_truncations, infos_list = result
         if isinstance(obs_list, (list, tuple)):
             extracted_obs = obs_list[-1] if obs_list else None
         if isinstance(infos_list, (list, tuple)):
@@ -709,14 +742,14 @@ class EnvWorker(Worker):
         # Seeds restart at zero for every env of a heterogeneous mode, so each env
         # writes its videos under its own name.
         if mode == "train":
-            for i in range(self.stage_num):
+            for i in range(len(self.env_list)):
                 if self.train_assignment.cfg.video_cfg.save_video:
                     flush_video = get_env_attr(self.env_list[i], "flush_video")
                     if callable(flush_video):
                         flush_video(self.train_assignment.name)
                 self.env_list[i].update_reset_state_ids()
         elif mode == "eval":
-            for i in range(self.stage_num):
+            for i in range(len(self.eval_env_list)):
                 if self.eval_assignment.cfg.video_cfg.save_video:
                     flush_video = get_env_attr(self.eval_env_list[i], "flush_video")
                     if callable(flush_video):
@@ -836,9 +869,9 @@ class EnvWorker(Worker):
 
         env_outputs: list[EnvOutput] = []
         if not self.train_assignment.cfg.auto_reset:
-            for stage_id in range(self.stage_num):
-                self.env_list[stage_id].is_start = True
-                extracted_obs, infos = self.env_list[stage_id].reset()
+            for extracted_obs, infos in self._reset_stages(
+                self.env_list, self.train_num_envs_per_stage
+            ):
                 dones = get_zero_dones()
                 terminations = dones.clone()
                 truncations = dones.clone()
@@ -953,7 +986,7 @@ class EnvWorker(Worker):
             episode_data=chunk_step_data if self.enable_online_lerobot else None,
             trajectory_infos=(
                 self._select_trajectory_infos(
-                    env_output.env_infos, self.env_list[stage_id]
+                    env_output.env_infos, self._train_stage_env(stage_id)
                 )
                 if stage_id is not None
                 else None
@@ -1059,7 +1092,7 @@ class EnvWorker(Worker):
         if continue_smooth and not is_last:
             policy_input = self.smooth_intervene.build_external_policy_input(
                 stage_id,
-                env=self.env_list[stage_id],
+                env=self._train_stage_env(stage_id),
                 obs=self._train_policy_obs(env_output, env_output.obs),
             )
         else:
@@ -1139,7 +1172,7 @@ class EnvWorker(Worker):
             if self.smooth_intervene.is_active(stage_id):
                 policy_input = self.smooth_intervene.build_external_policy_input(
                     stage_id,
-                    env=self.env_list[stage_id],
+                    env=self._train_stage_env(stage_id),
                     obs=self._train_policy_obs(
                         env_outputs[stage_id], env_outputs[stage_id].obs
                     ),
@@ -1259,6 +1292,94 @@ class EnvWorker(Worker):
             decoupled_mode=self.env_decoupled_mode,
         ).async_wait()
 
+    @Worker.timer("env_interact_step")
+    def _shared_world_step(self, payloads, env, assignment, lanes_per_stage):
+        """Advance one world with actions from every route and unpack its stage batches."""
+        # Policy feedback and actions must follow the same lane order.
+        sizes = [lanes_per_stage] * self.stage_num
+        received = [self._infer_action_batch_size(payload) for payload in payloads]
+        if received != sizes:
+            raise ValueError(
+                f"Expected {sizes} actions across pipeline stages, received {received}"
+            )
+        raw = self._consume_action_payload(merge_batch_values(payloads), env)
+        executed, actions = self._prepare_env_actions(raw, assignment)
+        observations, rewards, terms, truncs, infos = env.chunk_step(actions)
+
+        # The outer observation and info lists index time, their contents index lanes.
+        obs_by_stage = zip(*(split_batch_value(frame, sizes) for frame in observations))
+        infos_by_stage = zip(*(split_batch_value(info, sizes) for info in infos))
+        stages = []
+        for stage_raw, stage_exec, obs, rew, term, trunc, step_infos in zip(
+            split_batch_value(raw, sizes),
+            split_batch_value(executed, sizes),
+            obs_by_stage,
+            split_batch_value(rewards, sizes),
+            split_batch_value(terms, sizes),
+            split_batch_value(truncs, sizes),
+            infos_by_stage,
+            strict=True,
+        ):
+            for info in step_infos:
+                mask = info.get("_final_observation")
+                if mask is not None and not mask.any():
+                    # A different stage reset. Keep this route's bootstrap on its normal observation.
+                    for key in (
+                        "final_observation",
+                        "final_info",
+                        "_final_observation",
+                        "_final_info",
+                        "_elapsed_steps",
+                    ):
+                        info.pop(key, None)
+            # Each stage ends its video at the last action any of its lanes executed.
+            # Keep the complete final observation (including reset cameras) in the last slot.
+            action_mask = step_infos[-1].get("valid_action_mask")
+            if len(obs) > 1 and action_mask is not None:
+                frame_count = max(1, int(action_mask.sum(dim=1).max()))
+                obs = (*obs[: frame_count - 1], obs[-1])
+            stages.append(
+                (stage_raw, stage_exec, (list(obs), rew, term, trunc, list(step_infos)))
+            )
+        return stages
+
+    async def _train_stage_steps(self, channel, env_outputs, cooperative_yield):
+        if self.stage_num > 1 and len(self.env_list) == 1:
+            snapshots = (
+                [clone_nested_to_cpu(output.obs) for output in env_outputs]
+                if self.enable_online_lerobot
+                else [None] * self.stage_num
+            )
+            payloads = [
+                await self._recv_actions(channel, stage)
+                for stage in range(self.stage_num)
+            ]
+            results = self._shared_world_step(
+                payloads,
+                self.env_list[0],
+                self.train_assignment,
+                self.train_num_envs_per_stage,
+            )
+            for stage, (actions, executed, result) in enumerate(results):
+                self.smooth_intervene.remember_actions(stage, actions)
+                output, info, data = self._train_step_output(executed, result)
+                if self.enable_online_lerobot:
+                    data["initial_observation"] = snapshots[stage]
+                yield stage, output, info, data
+            return
+        for stage in range(self.stage_num):
+            if cooperative_yield:
+                await asyncio.sleep(0)
+            payload = await self._recv_actions(channel, stage)
+            actions = self._consume_action_payload(payload, self.env_list[stage])
+            self.smooth_intervene.remember_actions(stage, actions)
+            if self.enable_online_lerobot:
+                snapshot = clone_nested_to_cpu(env_outputs[stage].obs)
+            output, info, data = self.env_interact_step(actions, stage)
+            if self.enable_online_lerobot:
+                data["initial_observation"] = snapshot
+            yield stage, output, info, data
+
     @Worker.timer("run_interact_once")
     async def _run_interact_once(
         self,
@@ -1289,28 +1410,14 @@ class EnvWorker(Worker):
                 await self._maybe_wait_env_delay(stage_id)
 
             for chunk_step_idx in range(self.n_train_chunk_steps):
-                for stage_id in range(self.stage_num):
-                    if cooperative_yield:
-                        await asyncio.sleep(0)
-
-                    action_payload = await self._recv_actions(input_channel, stage_id)
-                    actions = self._consume_action_payload(
-                        action_payload,
-                        self.env_list[stage_id],
-                    )
-                    self.smooth_intervene.remember_actions(stage_id, actions)
-
-                    if self.enable_online_lerobot:
-                        # Snapshot before stepping; environments may reuse obs buffers.
-                        initial_observation = clone_nested_to_cpu(
-                            env_outputs[stage_id].obs
-                        )
-                    env_output, env_info, chunk_step_data = self.env_interact_step(
-                        actions,
-                        stage_id,
-                    )
-                    if self.enable_online_lerobot:
-                        chunk_step_data["initial_observation"] = initial_observation
+                async for (
+                    stage_id,
+                    env_output,
+                    env_info,
+                    chunk_step_data,
+                ) in self._train_stage_steps(
+                    input_channel, env_outputs, cooperative_yield
+                ):
                     # Delay the next observation without blocking other worker tasks.
                     await self._maybe_wait_env_delay(stage_id)
 
@@ -1342,11 +1449,13 @@ class EnvWorker(Worker):
                         stage_id,
                     )
                     if (
-                        get_env_attr(self.env_list[stage_id], "insert_delay_metrics")
+                        get_env_attr(
+                            self._train_stage_env(stage_id), "insert_delay_metrics"
+                        )
                         is not None
                     ):
                         env_metrics["time/interact_delay"].append(
-                            self.env_list[stage_id].insert_delay_metrics()
+                            self._train_stage_env(stage_id).insert_delay_metrics()
                         )
                     env_outputs[stage_id] = env_output
                     should_record = (
@@ -1386,18 +1495,53 @@ class EnvWorker(Worker):
 
         return env_metrics
 
+    def _receive_eval_actions(self, input_channel: Channel, stage_id: int):
+        return self.recv_from(
+            group_name=self.cfg.rollout.group_name,
+            channel=input_channel,
+            tag="eval_rollout_results",
+            route_key=stage_id if not self.env_decoupled_mode else None,
+            batch_size=self.eval_batch_size,
+            merge_fn=self._merge_action_batches,
+            infer_batch_size_fn=self._infer_action_batch_size,
+            async_op=True,
+            decoupled_mode=self.env_decoupled_mode,
+        ).wait()
+
+    def _eval_stage_steps(self, input_channel: Channel):
+        if len(self.eval_env_list) < self.stage_num:
+            payloads = [
+                self._receive_eval_actions(input_channel, stage)
+                for stage in range(self.stage_num)
+            ]
+            results = self._shared_world_step(
+                payloads,
+                self.eval_env_list[0],
+                self.eval_assignment,
+                self.eval_num_envs_per_stage,
+            )
+            for stage, (_, _, result) in enumerate(results):
+                yield stage, *self._eval_step_output(stage, result)
+            return
+        for stage, env in enumerate(self.eval_env_list):
+            payload = self._receive_eval_actions(input_channel, stage)
+            actions = self._consume_action_payload(payload, env)
+            if isinstance(actions, torch.Tensor):
+                actions = actions.detach().cpu().numpy()
+            yield stage, *self.env_evaluate_step(np.asarray(actions), stage)
+
     @Worker.timer("evaluate")
     def evaluate(self, input_channel: Channel, rollout_channel: Channel):
         eval_metrics = defaultdict(list)
         early_stop_on_done = self.eval_assignment.cfg.get("early_stop_on_done", False)
         for eval_rollout_epoch in range(self.eval_rollout_epoch):
             if not self.eval_assignment.cfg.auto_reset or eval_rollout_epoch == 0:
-                for stage_id in range(self.stage_num):
-                    self.eval_env_list[stage_id].is_start = True
+                for stage_id, (extracted_obs, infos) in enumerate(
+                    self._reset_stages(self.eval_env_list, self.eval_num_envs_per_stage)
+                ):
                     self.eval_prev_done[stage_id] = torch.zeros(
                         self.eval_num_envs_per_stage, dtype=torch.bool
                     )
-                    extracted_obs, infos = self.eval_env_list[stage_id].reset()
                     env_output = EnvOutput(
                         obs=extracted_obs,
                         final_obs=(
@@ -1421,30 +1565,9 @@ class EnvWorker(Worker):
 
             eval_epoch_done = False
             for eval_step in range(self.n_eval_chunk_steps):
-                for stage_id in range(self.stage_num):
-                    action_payload = self.recv_from(
-                        group_name=self.cfg.rollout.group_name,
-                        channel=input_channel,
-                        tag="eval_rollout_results",
-                        route_key=stage_id if not self.env_decoupled_mode else None,
-                        batch_size=self.eval_batch_size,
-                        merge_fn=self._merge_action_batches,
-                        infer_batch_size_fn=self._infer_action_batch_size,
-                        async_op=True,
-                        decoupled_mode=self.env_decoupled_mode,
-                    ).wait()
-                    raw_chunk_actions = self._consume_action_payload(
-                        action_payload,
-                        self.eval_env_list[stage_id],
-                    )
-                    if isinstance(raw_chunk_actions, torch.Tensor):
-                        raw_chunk_actions = raw_chunk_actions.detach().cpu().numpy()
-                    else:
-                        raw_chunk_actions = np.asarray(raw_chunk_actions)
-                    env_output, env_info = self.env_evaluate_step(
-                        raw_chunk_actions, stage_id
-                    )
-
+                for stage_id, env_output, env_info in self._eval_stage_steps(
+                    input_channel
+                ):
                     for key, value in env_info.items():
                         eval_metrics[key].append(value)
 
@@ -1494,9 +1617,9 @@ class EnvWorker(Worker):
                     break
 
             self.finish_rollout(mode="eval")
-        for stage_id in range(self.stage_num):
-            if self.eval_enable_offload:
-                get_env_attr(self.eval_env_list[stage_id], "offload")()
+        if self.eval_enable_offload:
+            for env in self.eval_env_list:
+                get_env_attr(env, "offload")()
 
         for key, value in eval_metrics.items():
             eval_metrics[key] = torch.cat(value, dim=0).contiguous().cpu()

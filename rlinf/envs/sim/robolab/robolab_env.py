@@ -110,10 +110,20 @@ def _actor_environment(settings: dict) -> dict[str, str]:
 class RoboLabEnv:
     """Expose a RoboLab Ray actor through RLinf's rollout environment contract."""
 
-    def __init__(self, cfg, num_envs, seed_offset, total_num_processes, worker_info):
-        del total_num_processes, worker_info
+    def __init__(
+        self,
+        cfg,
+        num_envs,
+        seed_offset,
+        total_num_processes,
+        worker_info,
+        *,
+        lanes_per_stage: int | None = None,
+    ):
+        del worker_info
         self.cfg = cfg
         self.num_envs = num_envs
+        self.lanes_per_stage = lanes_per_stage
         self.is_start = True
         self._process = None
         self._closed = False
@@ -132,6 +142,9 @@ class RoboLabEnv:
 
         settings = OmegaConf.to_container(cfg.init_params, resolve=True)
         output_dir = Path(settings["output_dir"])
+        # Concurrent Worlds write native files with identical recording names.
+        if cfg.get("share_world_across_stages", False) and total_num_processes > 1:
+            output_dir = output_dir / f"world-{seed_offset}"
         settings["output_dir"] = str(
             output_dir if output_dir.is_absolute() else Path.cwd() / output_dir
         )
@@ -142,6 +155,8 @@ class RoboLabEnv:
             max_episode_steps=cfg.max_episode_steps,
             auto_reset=self.auto_reset,
         )
+        if lanes_per_stage is not None:
+            settings["lanes_per_stage"] = lanes_per_stage
         self._start_process(_resolve_robolab_dir(), settings)
 
     def _start_process(self, robolab_dir: Path, settings: dict) -> None:
@@ -210,7 +225,10 @@ class RoboLabEnv:
         }
         info = {"episode": episode}
         executed_steps = result.get("executed_steps")
-        if executed_steps is not None and not self.cfg.get("is_eval", False):
+        if executed_steps is not None and (
+            not self.cfg.get("is_eval", False)
+            or (self.lanes_per_stage is not None and result.get("frames") is not None)
+        ):
             info["valid_action_mask"] = valid_action_mask_from_counts(
                 np.array(executed_steps, copy=True), actions.shape[1]
             )

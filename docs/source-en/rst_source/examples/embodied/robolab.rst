@@ -122,6 +122,28 @@ Setup and Run
            robolab_banana_in_bowl_ppo_openpi_pi05 \
            actor.model.model_path=./RLinf-Pi05-RoboLab-droid-jointpos
 
+      To run eight environments on one env worker with two policy batches of four,
+      set the following fields in the PPO recipe:
+
+      .. code-block:: yaml
+
+         rollout:
+           pipeline_stage_num: 2
+         env:
+           train:
+             total_num_envs: 8
+             share_world_across_stages: true
+
+      By default each stage starts its own Isaac Sim application. With sharing
+      enabled the worker waits for both action batches, steps all eight
+      environments in one application, and sends each stage its four results.
+      Each environment keeps its own reward, terminal observation, and reset.
+      The simulator draws initial states in a different order when the number
+      of worlds changes, so a fixed seed can produce different trajectories.
+      Use ``env.eval.share_world_across_stages`` to enable sharing for evaluation.
+      When multiple RoboLab workers run in shared mode, each writes its
+      native recordings under ``world-<rank>/`` in the configured output directory.
+
       Or run standalone evaluation on the default task (``BowlStackingLeftOnRightTask``, 10 episodes):
 
       .. code-block:: bash
