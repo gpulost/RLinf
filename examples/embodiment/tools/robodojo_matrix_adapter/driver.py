@@ -3,6 +3,7 @@ from pathlib import Path
 import ray
 from omegaconf import OmegaConf,open_dict
 from mock_ext import register
+from output_isolation import isolate_outputs
 register()
 from rlinf.config import validate_cfg
 from rlinf.scheduler import Cluster,Channel
@@ -14,7 +15,7 @@ with open_dict(cfg):
  cfg.env.train.task_config.shared_world=True;cfg.env.eval.task_config.shared_world=True
  cfg.rollout.pipeline_stage_num=int(os.environ['MATRIX_WORLDS'])
  cfg.env.train.total_num_envs=int(os.environ['MATRIX_TOTAL_ENVS'])
- cfg.runner.logger.log_path=str(p);cfg.runner.per_worker_log_path=str(p/'worker-logs')
+ cfg=isolate_outputs(cfg,p)
 cfg=validate_cfg(cfg);(p/'resolved-config.yaml').write_text(OmegaConf.to_yaml(cfg,resolve=True))
 start=time.monotonic();cluster=Cluster(cluster_cfg=cfg.cluster,distributed_log_dir=cfg.runner.per_worker_log_path);place=HybridComponentPlacement(cfg,cluster)
 roll=MultiStepRolloutWorker.create_group(cfg).launch(cluster,name=cfg.rollout.group_name,placement_strategy=place.get_strategy('rollout'))
