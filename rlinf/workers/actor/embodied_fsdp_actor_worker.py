@@ -1318,6 +1318,10 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
         with backward_ctx:
             self.grad_scaler.scale(loss).backward()
 
+        if self._uses_dm05_cot():
+            from rlinf.algorithms.dm05_gradient_sync import restore_frozen_dm05_embedding_identity
+            restore_frozen_dm05_embedding_identity(self.model)
+
         metrics_data["actor/total_loss"] = loss.detach().item()
         append_to_dict(metrics, metrics_data)
 
