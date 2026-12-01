@@ -268,6 +268,9 @@ class RoboDojoEnv(gym.Env):
             raise ValueError(
                 f"task_config.shared_world must be a boolean, got {shared_world!r}."
             )
+        self._session_ids = (
+            [uuid4().hex for _ in range(num_envs)] if shared_world else None
+        )
         self.center_crop = cfg.get("center_crop", False)
         self.state_action_order = str(cfg.get("state_action_order", "native")).lower()
         self._state_perm, self._action_perm = state_action_permutations(
@@ -450,6 +453,13 @@ class RoboDojoEnv(gym.Env):
             "task_descriptions": [obs["instruction"] for obs in raw_obs],
         }
 
+    def _attach_session_observation(self, obs: dict) -> dict:
+        if getattr(self, "_session_ids", None) is not None:
+            # Copies keep terminal observations tied to the episode before reset.
+            obs["session_ids"] = self._session_ids.copy()
+            obs["current_action_steps"] = self._elapsed_steps.clone()
+        return obs
+
     def reset(
         self, env_idx: int | list[int] | None = None, env_seeds: list[int] | None = None
     ) -> tuple[dict, dict]:
@@ -473,6 +483,13 @@ class RoboDojoEnv(gym.Env):
                     seeds = self.reset_state_ids.tolist()
         observations = self._extract_obs_image(ray.get(self._process.get_obs.remote()))
         self._reset_metrics(env_idx)
+        if self._session_ids is not None:
+            indices = (
+                range(self.num_envs) if env_idx is None else np.atleast_1d(env_idx)
+            )
+            for index in indices:
+                self._session_ids[int(index)] = uuid4().hex
+        self._attach_session_observation(observations)
         self._is_start = False
         return observations, {}
 
@@ -565,6 +582,7 @@ class RoboDojoEnv(gym.Env):
                 )
         if self.record_metrics:
             self._record_metrics(reward, infos, active_mask=active)
+        self._attach_session_observation(obs)
         dones = terminated | truncated
         if auto_reset and self.auto_reset and dones.any():
             obs, infos = self._auto_reset(dones, obs, infos)
