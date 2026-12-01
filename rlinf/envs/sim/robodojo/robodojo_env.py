@@ -51,6 +51,7 @@ Keep enable_offload false: this adapter exposes terminal offload, not suspend/re
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -83,13 +84,36 @@ _ALOHA_ACTION_LABELS = ("left_arm", "left_gripper", "right_arm", "right_gripper"
 UNSTABLE_RESET_ATTEMPTS = 8
 
 
-def _is_unstable_scene(exc: BaseException) -> bool:
-    """Whether a bridge error is the runtime's layout settle failure.
+_TERMINAL_RESET_ERRORS = frozenset(
+    {"_CandidateCleanupError", "RandomSceneUnstableExhausted"}
+)
+_RETRYABLE_RESET_ERRORS = frozenset({"UnStableError", "_CandidateUnstable"})
+_EXCEPTION_LINE = re.compile(r"^(?:[\w]+\.)*(?P<name>[A-Za-z_]\w*)(?::(?: .*)?)?$")
 
-    A single in-process slot raises ``UnStableError`` itself; a remote slot
-    re-raises it as a ``RuntimeError`` that carries the traceback text.
-    """
-    return type(exc).__name__ == "UnStableError" or "UnStableError" in str(exc)
+
+def _is_unstable_scene(exc: BaseException) -> bool:
+    """Accept only a typed settle failure or its serialized Ray traceback."""
+    if not isinstance(exc, ray.exceptions.RayTaskError):
+        return type(exc).__name__ == "UnStableError" and not (
+            exc.__cause__ or exc.__context__
+        )
+
+    cause = exc.cause
+    if type(cause).__name__ == "UnStableError":
+        return not (cause.__cause__ or cause.__context__)
+    if type(cause) is not RuntimeError or cause.__cause__ or cause.__context__:
+        return False
+    detail = str(cause)
+    if not detail.startswith("Traceback (most recent call last):\n"):
+        return False
+    lines = [line.strip() for line in detail.splitlines() if line.strip()]
+    matches = [_EXCEPTION_LINE.fullmatch(line) for line in lines]
+    if any(
+        match and match.group("name") in _TERMINAL_RESET_ERRORS for match in matches
+    ):
+        return False
+    last = matches[-1]
+    return bool(last and last.group("name") in _RETRYABLE_RESET_ERRORS)
 
 
 def _curobo_config_resolves(config: Path) -> bool:
