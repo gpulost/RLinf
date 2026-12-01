@@ -430,8 +430,29 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
                 kwargs["normalize_advantages"] = normalize_advantages
 
             if dm05_cot:
+                if (algorithm_cfg.adv_type != "gae" or algorithm_cfg.reward_type != "chunk_level"
+                        or algorithm_cfg.loss_type != "actor_critic"):
+                    raise ValueError("DM05 CoT requires gae, chunk_level rewards and actor_critic loss")
+                # Validate the eventual native trajectory weighting before the
+                # head-only warmup can update optimizer state.
+                weighted = add_loss_weights(
+                    dict(batch), reward_type=algorithm_cfg.reward_type,
+                    reference_length=self._rollout_geometry.layout.reference_lengths(
+                        self.cfg.algorithm.get("env_weighting", "trajectory")
+                    )[spec.name],
+                    loss_weight=algorithm_cfg.get("loss_weight", 1.0),
+                )
+                ratio = weighted["loss_mask_ratio"]
+                invalid = torch.tensor(
+                    int(not bool(torch.allclose(ratio, torch.ones_like(ratio)))),
+                    device=self.device, dtype=torch.int32,
+                )
+                if torch.distributed.is_available() and torch.distributed.is_initialized():
+                    torch.distributed.all_reduce(invalid, op=torch.distributed.ReduceOp.MAX)
+                if invalid.item():
+                    raise ValueError("DM05 CoT token loss requires unit trajectory weights on every rank")
                 from rlinf.algorithms.dm05_cot_training import prepare
-                dm05_metrics.update(prepare(self, batch))
+                dm05_metrics.update(prepare(self, batch, algorithm_cfg))
             else:
                 batch.update(calculate_adv_and_returns(**kwargs))
             if kwargs["loss_mask"] is not None:
@@ -460,21 +481,32 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
 
     def save_checkpoint(self, save_path: str, step: int = 0) -> None:
         super().save_checkpoint(save_path, step)
-        if self._uses_dm05_cot():
+        if self._uses_dm05_cot() and not self.cfg.actor.get("fsdp_config", {}).get("stream_checkpoint", False):
+            import json
             from pathlib import Path
-            marker = Path(save_path) / f"dm05_cot_warmup_rank{self._rank}.txt"
-            marker.write_text("complete\n" if getattr(self, "_r6_warmed", False) else "pending\n")
+            marker = Path(save_path) / f"dm05_cot_manager_rank{self._rank}.json"
+            marker.write_text(json.dumps({
+                "value_warmup_complete": bool(getattr(self, "_r6_warmed", False)),
+                "optimizer_steps": self.optimizer_steps,
+                "grad_scaler": self.grad_scaler.state_dict(),
+            }))
 
     def load_checkpoint(self, load_path: str) -> None:
-        if self._uses_dm05_cot():
+        use_marker = self._uses_dm05_cot() and not self.cfg.actor.get("fsdp_config", {}).get("stream_checkpoint", False)
+        if use_marker:
+            import json
             from pathlib import Path
-            marker = Path(load_path) / f"dm05_cot_warmup_rank{self._rank}.txt"
-            if not marker.is_file() or marker.read_text().strip() not in ("complete", "pending"):
-                raise RuntimeError(f"Missing or invalid DM05 CoT warmup marker: {marker}")
-            warmed = marker.read_text().strip() == "complete"
+            marker = Path(load_path) / f"dm05_cot_manager_rank{self._rank}.json"
+            if not marker.is_file():
+                raise RuntimeError(f"Missing DM05 CoT warmup marker: {marker}")
+            metadata = json.loads(marker.read_text())
+            if not {"value_warmup_complete", "optimizer_steps", "grad_scaler"} <= metadata.keys():
+                raise RuntimeError(f"Invalid DM05 CoT manager metadata: {marker}")
         super().load_checkpoint(load_path)
-        if self._uses_dm05_cot():
-            self._r6_warmed = warmed
+        if use_marker:
+            self._r6_warmed = bool(metadata["value_warmup_complete"])
+            self.optimizer_steps = metadata["optimizer_steps"]
+            self.grad_scaler.load_state_dict(metadata["grad_scaler"])
 
     def _uses_dm05_cot(self) -> bool:
         model = self.cfg.actor.model

@@ -46,3 +46,13 @@ def restore_idle_parameter_views(model):
         if handle._training_state != HandleTrainingState.IDLE:
             raise RuntimeError(f"Expected idle FSDP handle: {handle._training_state}")
         handle._use_unsharded_views(as_params=True)
+
+
+def validate_no_shard_orig_params(model):
+    """The manual warmup reduction requires full, original parameters per rank."""
+    from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+    for module in model.modules():
+        if isinstance(module, FSDP):
+            handle = getattr(module, "_handle", None)
+            if handle is not None and (handle.uses_sharded_strategy or not handle._use_orig_params):
+                raise ValueError("DM05 CoT head warmup requires FSDP NO_SHARD and use_orig_params=True")

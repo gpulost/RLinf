@@ -366,6 +366,10 @@ class FSDPModelManager:
         Returns:
             - dict: The state dict of the FSDP wrapped model according to the specified options
         """
+        if self._cfg.fsdp_config.get("stream_checkpoint", False):
+            from rlinf.hybrid_engines.fsdp.dm05_stream_checkpoint import direct_state
+            state = direct_state(self.model)
+            return {key: value.cpu() for key, value in state.items()} if cpu_offload else state
         state_dict = self._strategy.get_model_state_dict(
             self.model, cpu_offload, full_state_dict
         )
@@ -399,6 +403,18 @@ class FSDPModelManager:
             self.load_optimizer(self.device)
             self.is_optimizer_offloaded = False
 
+        if self._cfg.fsdp_config.get("stream_checkpoint", False):
+            import json
+            from pathlib import Path
+            from rlinf.hybrid_engines.fsdp.dm05_stream_checkpoint import load
+            metadata = json.loads((Path(load_path) / "stream_v1/manager.json").read_text())
+            if not {"optimizer_steps", "grad_scaler", "value_warmup_complete"} <= metadata.keys():
+                raise ValueError("Incomplete DM05 stream checkpoint manager metadata")
+            load(self.model, self.optimizer, self.lr_scheduler, load_path)
+            self.optimizer_steps = metadata["optimizer_steps"]
+            self._r6_warmed = bool(metadata["value_warmup_complete"])
+            self.grad_scaler.load_state_dict(metadata["grad_scaler"])
+            return
         self._strategy.load_checkpoint(
             self.model, self.optimizer, self.lr_scheduler, load_path
         )
@@ -425,20 +441,41 @@ class FSDPModelManager:
             save_full_model_weights = self._cfg.fsdp_config.get(
                 "save_full_model_weights", True
             )
-            self._strategy.save_checkpoint(
-                self.model,
-                self.optimizer,
-                self.lr_scheduler,
-                save_path,
-                save_full_model_weights=save_full_model_weights,
-            )
-            if self.ema is not None:
-                self.ema.save_checkpoint(
+            if self._cfg.fsdp_config.get("stream_checkpoint", False):
+                import json
+                from pathlib import Path
+
+                from rlinf.hybrid_engines.fsdp.dm05_stream_checkpoint import save
+
+                save(self.model, self.optimizer, self.lr_scheduler, save_path, step)
+                if self._rank == 0:
+                    (Path(save_path) / "stream_v1/manager.json").write_text(
+                        json.dumps(
+                            {
+                                "optimizer_steps": self.optimizer_steps,
+                                "grad_scaler": self.grad_scaler.state_dict(),
+                                "value_warmup_complete": bool(
+                                    getattr(self, "_r6_warmed", False)
+                                ),
+                            }
+                        )
+                    )
+                torch.distributed.barrier()
+            else:
+                self._strategy.save_checkpoint(
                     self.model,
-                    self._strategy,
+                    self.optimizer,
+                    self.lr_scheduler,
                     save_path,
                     save_full_model_weights=save_full_model_weights,
                 )
+                if self.ema is not None:
+                    self.ema.save_checkpoint(
+                        self.model,
+                        self._strategy,
+                        save_path,
+                        save_full_model_weights=save_full_model_weights,
+                    )
         finally:
             if restore_weight_offload:
                 self.offload_param_and_grad()
