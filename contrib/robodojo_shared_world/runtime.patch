@@ -2081,10 +2081,10 @@ index a7d2463..82569cc 100644
          if self.n_envs == 1 and threading.current_thread() is not threading.main_thread():
 diff --git a/robodojo_runtime/camera_readiness.py b/robodojo_runtime/camera_readiness.py
 new file mode 100644
-index 0000000..142545e
+index 0000000..8a1faea
 --- /dev/null
 +++ b/robodojo_runtime/camera_readiness.py
-@@ -0,0 +1,87 @@
+@@ -0,0 +1,115 @@
 +"""Narrow detection and bounded retry for transient camera readiness."""
 +
 +import time
@@ -2147,6 +2147,34 @@ index 0000000..142545e
 +    """Translate only Replicator's known missing overscan metadata failure."""
 +    try:
 +        return read(device=device)
++    except IndexError as error:
++        # Replicator resizes before its own empty-buffer/cache check. Only a
++        # genuine empty 1-D buffer for a 2-D annotator is transient here.
++        caller = None
++        frame = error.__traceback__
++        while frame is not None and frame.tb_next is not None:
++            caller, frame = frame, frame.tb_next
++        code = frame.tb_frame.f_code if frame is not None else None
++        path = code.co_filename.replace("\\", "/") if code else ""
++        local = frame.tb_frame.f_locals if frame else {}
++        data, params = local.get("data"), local.get("data_params")
++        parent = caller.tb_frame if caller else None
++        owner = parent.f_locals.get("cls") if parent else None
++        annotator_id = parent.f_locals.get("annotator_id") if parent else None
++        if (str(error) == "tuple index out of range"
++                and code is not None and code.co_name == "_resize_data_for_overscan"
++                and path.endswith("/omni/replicator/core/scripts/utils/annotator_utils.py")
++                and getattr(data, "shape", None) == (0,)
++                and getattr(data, "size", None) == 0
++                and isinstance(params, dict) and params.get("is2DArray") is True
++                and parent is not None and parent.f_code.co_name == "get_data"
++                and owner is not None and getattr(owner, "__name__", None) == "AnnotatorCache"
++                and annotator_id is not None):
++            # The vendor would clear this cache after handling an empty array,
++            # but its resize raised before reaching that branch.
++            owner.clear(annotator_id)
++            raise not_ready(f"Camera {camera}: annotator {annotator} returned an empty 2D buffer") from error
++        raise
 +    except TypeError as error:
 +        frame = error.__traceback__
 +        while frame is not None and frame.tb_next is not None:
@@ -4566,6 +4594,69 @@ index 0000000..2291dde
 +    assert descriptions.instruction[2] == ["old lane 2"]
 +    with pytest.raises(IndexError):
 +        observations.reset_selected([1, 1])
+diff --git a/tests/test_replicator_empty_resize.py b/tests/test_replicator_empty_resize.py
+new file mode 100644
+index 0000000..885ae38
+--- /dev/null
++++ b/tests/test_replicator_empty_resize.py
+@@ -0,0 +1,57 @@
++import numpy as np
++import pytest
++from robodojo_runtime.camera_readiness import read_replicator_annotator, retry_candidate_observation
++
++class NotReady(Exception):
++    pass
++
++
++def make_reader(data, is_2d=True):
++    ns = {'data': data, 'params': {'is2DArray': is_2d}, 'cleared': []}
++    exec(compile('''
++def _resize_data_for_overscan(data, data_params):
++    return data.shape[1]
++class AnnotatorCache:
++    @classmethod
++    def clear(cls, annotator_id):
++        cleared.append(annotator_id)
++    @classmethod
++    def get_data(cls, annotator_id):
++        return _resize_data_for_overscan(data, params)
++''', '/synthetic/omni/replicator/core/scripts/utils/annotator_utils.py', 'exec'), ns)
++    return lambda **kw: ns['AnnotatorCache'].get_data(123), ns['cleared']
++
++
++def invoke(read):
++    return read_replicator_annotator(read, device='cpu', camera=['cam'], annotator='rgb', not_ready=NotReady)
++
++
++def test_only_empty_2d_buffer_is_retryable_and_clears_vendor_cache():
++    read, cleared = make_reader(np.empty((0,)))
++    with pytest.raises(NotReady, match='empty 2D buffer'):
++        invoke(read)
++    assert cleared == [123]
++
++
++@pytest.mark.parametrize('data,is_2d', [(np.ones((3,)), True), (np.empty((0,)), False)])
++def test_nonempty_or_non2d_index_errors_propagate(data, is_2d):
++    read, cleared = make_reader(data, is_2d)
++    with pytest.raises(IndexError, match='tuple index out of range'):
++        invoke(read)
++    assert not cleared
++
++
++def test_unrelated_index_error_propagates():
++    def read(**kw):
++        return [][0]
++    with pytest.raises(IndexError):
++        invoke(read)
++
++
++def test_empty_buffer_retry_is_bounded_without_physics_step():
++    read, cleared = make_reader(np.empty((0,)))
++    renders = []
++    with pytest.raises(RuntimeError, match='after 3 attempts'):
++        retry_candidate_observation(lambda: invoke(read), lambda: renders.append(1), NotReady, attempts=3)
++    assert len(renders) == 2
++    assert cleared == [123, 123, 123]
 diff --git a/tests/test_reward_lane_reset.py b/tests/test_reward_lane_reset.py
 new file mode 100644
 index 0000000..8056919
