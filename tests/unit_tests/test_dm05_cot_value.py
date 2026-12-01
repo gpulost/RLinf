@@ -109,7 +109,7 @@ def test_entirely_masked_advantages_remain_finite():
 def test_head_only_warmup_recomputes_critics_without_policy_update(monkeypatch):
     mod=importlib.import_module('rlinf.algorithms.dm05_cot_training')
     sync=importlib.import_module('rlinf.algorithms.dm05_gradient_sync')
-    monkeypatch.setattr(mod.dist,'all_reduce',lambda x:None)
+    monkeypatch.setattr(mod.dist,'all_reduce',lambda x, **kwargs:None)
     monkeypatch.setattr(sync,'sync_gradients',lambda optimizer:None)
     monkeypatch.setattr(sync,'restore_idle_parameter_views',lambda model:None)
     monkeypatch.setenv('DM05_VALUE_WARMUP_PASSES','1')
@@ -235,10 +235,95 @@ def test_dm05_warmup_checkpoint_marker_roundtrip(tmp_path, monkeypatch):
     actor.cfg=OmegaConf.create({'actor':{'model':{'model_type':'dm05_pi05','refresh8':{'cot_token_ppo':True}}}})
     actor._rank=0
     actor._r6_warmed=True
+    actor.optimizer_steps=7
+    actor.grad_scaler=SimpleNamespace(state_dict=lambda:{'scale': 8.},load_state_dict=lambda value: setattr(actor, 'loaded_scaler', value))
     actor.save_checkpoint(str(tmp_path),step=3)
     actor._r6_warmed=False
+    actor.optimizer_steps=0
     actor.load_checkpoint(str(tmp_path))
-    assert actor._r6_warmed
-    (tmp_path/'dm05_cot_warmup_rank0.txt').unlink()
+    assert actor._r6_warmed and actor.optimizer_steps == 7 and actor.loaded_scaler == {'scale': 8.}
+    (tmp_path/'dm05_cot_manager_rank0.json').unlink()
     with pytest.raises(RuntimeError,match='warmup marker'):
         actor.load_checkpoint(str(tmp_path))
+
+
+def test_prepare_respects_disabled_advantage_normalization():
+    from rlinf.algorithms.dm05_cot_training import temporal_targets
+    batch,features,action=fixture_batch(); actor=make_actor(batch)
+    pre=(1.+.1*features[...,0]+.2*features[...,1]).unsqueeze(-1)
+    post=(1.+.1*action[...,0]+.2*action[...,1]).unsqueeze(-1)
+    expected_text,expected_action,_,_=temporal_targets(batch['rewards'].sum(-1,keepdim=True),batch['dones'].any(-1,keepdim=True),pre,post,.9,.8)
+    cfg=SimpleNamespace(gamma=.9,gae_lambda=.8,normalize_advantages=False)
+    implementation()(actor,batch,cfg)
+    torch.testing.assert_close(batch['text_advantages'],expected_text)
+    torch.testing.assert_close(batch['advantages'],expected_action)
+
+
+def test_dm05_actor_rejects_non_gae_algorithm():
+    from rlinf.workers.actor import embodied_fsdp_actor_worker as worker
+    batch,_,_=fixture_batch();actor=make_actor(batch)
+    class Alg(dict):
+        reward_type='chunk_level';loss_type='actor_critic';adv_type='grpo';gamma=.9;gae_lambda=.8
+    spec=SimpleNamespace(name='target')
+    actor._rollout_geometry=SimpleNamespace(layout=SimpleNamespace(specs=[spec]))
+    actor.env_batches={'target':batch};actor._env_algorithm_cfgs={'target':Alg()}
+    actor.cfg.algorithm=Alg();actor.cfg.runner=SimpleNamespace(task_type='embodied')
+    actor.cfg.actor=SimpleNamespace(model=SimpleNamespace(num_action_chunks=2))
+    actor._uses_dm05_cot=lambda:True
+    actor.worker_timer=lambda *args,**kwargs:contextlib.nullcontext()
+    with pytest.raises(ValueError,match='requires gae'):
+        inspect.unwrap(worker.EmbodiedFSDPActor.compute_advantages_and_returns)(actor)
+
+
+def test_empty_global_warmup_never_steps_adamw_or_marks_complete(monkeypatch):
+    mod=importlib.import_module('rlinf.algorithms.dm05_cot_training')
+    monkeypatch.setattr(mod.dist,'all_reduce',lambda x, **kwargs:None)
+    monkeypatch.setenv('DM05_VALUE_WARMUP_PASSES','1')
+    class Model(torch.nn.Module):
+        def __init__(self):
+            super().__init__(); self.value_head=torch.nn.Linear(H,1)
+        def forward(self, *, forward_inputs, compute_values):
+            return {'values':self.value_head(forward_inputs['critic_only_features'])}
+        def no_sync(self): return contextlib.nullcontext()
+    batch,_,_=fixture_batch(); batch['loss_mask'].zero_();actor=make_actor(batch)
+    actor._r6_warmed=False;actor.model=Model()
+    actor.optimizer=torch.optim.AdamW(actor.model.parameters(),lr=.1,weight_decay=.1)
+    actor.cfg.actor=SimpleNamespace(global_batch_size=4)
+    actor.logger=SimpleNamespace(info=lambda *args:None)
+    before=[p.detach().clone() for p in actor.model.parameters()]
+    implementation()(actor,batch)
+    assert not actor._r6_warmed and not actor.optimizer.state
+    assert all(torch.equal(a,b) for a,b in zip(before,actor.model.parameters()))
+
+
+def test_manual_warmup_rejects_sharded_or_non_original_parameters(monkeypatch):
+    import torch.distributed.fsdp as fsdp
+    from rlinf.algorithms.dm05_gradient_sync import validate_no_shard_orig_params
+    class FakeFSDP:
+        def __init__(self, sharded, original):
+            self._handle=SimpleNamespace(uses_sharded_strategy=sharded,_use_orig_params=original)
+        def modules(self): return [self]
+    monkeypatch.setattr(fsdp,'FullyShardedDataParallel',FakeFSDP)
+    for sharded,original in [(True,True),(False,False)]:
+        with pytest.raises(ValueError,match='NO_SHARD'):
+            validate_no_shard_orig_params(FakeFSDP(sharded,original))
+    validate_no_shard_orig_params(FakeFSDP(False,True))
+
+
+def test_nonunit_loss_weight_rejected_before_head_warmup(monkeypatch):
+    from rlinf.workers.actor import embodied_fsdp_actor_worker as worker
+    from rlinf.algorithms import dm05_cot_training
+    batch,_,_=fixture_batch();actor=make_actor(batch)
+    batch['loss_mask_sum']=torch.full((T,B,1),float(T)*2)
+    class Alg(dict):
+        reward_type='chunk_level';loss_type='actor_critic';adv_type='gae';gamma=.9;gae_lambda=.8
+    spec=SimpleNamespace(name='target')
+    actor._rollout_geometry=SimpleNamespace(layout=SimpleNamespace(specs=[spec],reference_lengths=lambda weight:{'target':float(T)}))
+    actor.env_batches={'target':batch};actor._env_algorithm_cfgs={'target':Alg()}
+    actor.cfg.algorithm=Alg();actor.cfg.runner=SimpleNamespace(task_type='embodied')
+    actor.cfg.actor=SimpleNamespace(model=SimpleNamespace(num_action_chunks=2))
+    actor._uses_dm05_cot=lambda:True
+    actor.worker_timer=lambda *args,**kwargs:contextlib.nullcontext()
+    monkeypatch.setattr(dm05_cot_training,'prepare',lambda *args:pytest.fail('warmup reached'))
+    with pytest.raises(ValueError,match='unit trajectory weights'):
+        inspect.unwrap(worker.EmbodiedFSDPActor.compute_advantages_and_returns)(actor)
