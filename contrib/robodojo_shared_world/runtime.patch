@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 2d2f2e5..def5d0d 100644
+index 2d2f2e5..f05546d 100644
 --- a/README.md
 +++ b/README.md
-@@ -108,13 +108,78 @@ Observations include `full_image`, optional wrist images, flat `state`,
+@@ -108,13 +108,80 @@ Observations include `full_image`, optional wrist images, flat `state`,
  Step returns observations, chunk-total rewards, latched termination/truncation
  arrays of shape `(N,)`, and per-slot info dictionaries. It never auto-resets.
  
@@ -38,8 +38,10 @@ index 2d2f2e5..def5d0d 100644
 +with fresh simulation seeds. Other tasks and robot configurations should
 +use isolated slots.
 +
-+With `shared_world=True`, set `shared_world_camera_mode="per_camera"` to
-+allocate a separate render product for each lane's head and wrist cameras.
++The public VectorEnv currently rejects `shared_world_camera_mode="per_camera"`:
++warm reset can leave pending pose synchronization that interferes with later
++physics updates. The experimental implementation allocates a separate render
++product for each lane's head and wrist cameras.
 +The default shared-world camera mode is `"tiled"`. Both layouts expose RGB,
 +depth, intrinsics and extrinsics in the same global lane order. Independent
 +products reduce the observed tile-position RGB shifts. Differences in pixel
@@ -1438,7 +1440,7 @@ index 9acfde1..e351434 100644
          def run_control_seq(self, seq, frame_callback=None):
              """Execute a per-frame control sequence, recording an observation
 diff --git a/robodojo_runtime/bridge.py b/robodojo_runtime/bridge.py
-index a7d2463..6e1f101 100644
+index a7d2463..cd254b0 100644
 --- a/robodojo_runtime/bridge.py
 +++ b/robodojo_runtime/bridge.py
 @@ -14,9 +14,9 @@
@@ -1806,7 +1808,7 @@ index a7d2463..6e1f101 100644
      def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
          if n_envs <= 0 or len(env_seeds) != n_envs:
              raise ValueError("n_envs must be positive with one seed per slot")
-@@ -565,6 +665,14 @@ class VectorEnv:
+@@ -565,6 +665,16 @@ class VectorEnv:
          self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
          self._closed = False
          self.envs = []
@@ -1814,14 +1816,16 @@ index a7d2463..6e1f101 100644
 +        shared_world = task_config.get("shared_world", False)
 +        if not isinstance(shared_world, bool):
 +            raise ValueError("shared_world must be a boolean")
-+        _shared_world_camera_mode(task_config)
++        camera_mode = _shared_world_camera_mode(task_config)
++        if camera_mode == "per_camera":
++            raise RuntimeError("per_camera is disabled pending warm-reset physics validation")
 +        if shared_world:
 +            self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)
 +            return
          try:
              for index in range(n_envs):
                  config = dict(task_config)
-@@ -595,12 +703,19 @@ class VectorEnv:
+@@ -595,12 +705,19 @@ class VectorEnv:
          )
          if len(set(indices)) != len(indices) or any(i < 0 or i >= self.n_envs for i in indices):
              raise IndexError("invalid or duplicate environment index")
@@ -1841,7 +1845,7 @@ index a7d2463..6e1f101 100644
          return [self._call(i, "get_obs") for i in range(self.n_envs)]
  
      def step(self, actions) -> tuple:
-@@ -621,7 +736,11 @@ class VectorEnv:
+@@ -621,7 +738,11 @@ class VectorEnv:
              raise ValueError("actions must have shape (N, positive H, sum(action_dims))")
          if not np.isfinite(actions).all():
              raise ValueError("actions must be finite")
@@ -1854,7 +1858,7 @@ index a7d2463..6e1f101 100644
          obs, rewards, terminated, truncated, infos = zip(*results)
          return (
              list(obs),
-@@ -633,10 +752,15 @@ class VectorEnv:
+@@ -633,10 +754,15 @@ class VectorEnv:
  
      def check_seeds(self, seeds: list[int]) -> list[bool]:
          """Validate seeds against the native layout inventory."""
@@ -4286,10 +4290,10 @@ index 0000000..f775af3
 +            assert table.IsCollisionEnabled(group.GetPath(), other.GetPath()) == (lane == other_lane)
 diff --git a/tests/test_shared_world.py b/tests/test_shared_world.py
 new file mode 100644
-index 0000000..3a6e9ec
+index 0000000..2ffc3e6
 --- /dev/null
 +++ b/tests/test_shared_world.py
-@@ -0,0 +1,657 @@
+@@ -0,0 +1,662 @@
 +import multiprocessing
 +import threading
 +from types import SimpleNamespace
@@ -4354,6 +4358,11 @@ index 0000000..3a6e9ec
 +def test_per_camera_mode_requires_shared_world():
 +    with pytest.raises(ValueError, match="requires shared_world=True"):
 +        bridge.VectorEnv({"shared_world_camera_mode": "per_camera"}, 1, [0])
++
++
++def test_vector_rejects_per_camera_until_warm_reset_is_validated():
++    with pytest.raises(RuntimeError, match="per_camera is disabled"):
++        bridge.VectorEnv({"shared_world": True, "shared_world_camera_mode": "per_camera"}, 1, [0])
 +
 +
 +def test_per_camera_products_belong_to_the_live_world_only(monkeypatch):

@@ -1,6 +1,6 @@
 # RoboDojo shared World：开发中
 
-RLinf 分支基于 PR #1930 的 head `7e9e09da76c40f69cf8d121bf4f820b0a07a1f24`。`runtime.patch` 针对独立 RoboDojo runtime 基线 `6d76a0c4a49a7a47bf5ee3924de2ccd7ecb8a8b7`，对应开发快照 `8b3160e88fc9e2ceb57fc4b07d9f5720de9e91cf`；它用于在 RLinf fork 审阅和复现 runtime 变更，不要应用到 RLinf checkout。
+RLinf 分支基于 PR #1930 的 head `7e9e09da76c40f69cf8d121bf4f820b0a07a1f24`。`runtime.patch` 针对独立 RoboDojo runtime 基线 `6d76a0c4a49a7a47bf5ee3924de2ccd7ecb8a8b7`，对应开发快照 `87f08a0996dd57affda247ea70919a3aa19f6027`；它用于在 RLinf fork 审阅和复现 runtime 变更，不要应用到 RLinf checkout。
 
 该开发快照已实现 opt-in shared World、同步多 lane step 和使用独立 candidate 准备初态的 selective reset。当前只针对 Put Bottles Into Dustbin、ARX-X5、CPU PhysX 路径进行探索。shared World 的 GPU 绑定依赖 Linux Landlock、NVIDIA 标准设备节点和 Vulkan ICD；已在本任务 AIHC Job 的单卡双 Ray stage 验证。4 lane 和双 stage 环境侧 smoke 已运行；reset 修复后，4 lane public API 的 cold reset、partial reset 和 terminal latch 已再次通过；固定瓶型 pool 和 pre-play collision groups 的 4 lane 物理测试覆盖了跨 lane 落瓶、两次 partial reset 的抓持 peer 轨迹，以及全部 10 瓶型；这些是受控验证，不能代替完整 policy 轨迹。isolated/shared 相机 RGB 像素对照未通过，包含模型的 8 卡端到端 PPO 尚未验证。提前终止 action chunk 的 PPO mask 已通过 CPU 回归，分布式训练仍待验证。**不要将该快照用于正式训练。** RLinf 的默认路径保持原有行为。
 
@@ -13,4 +13,4 @@ git -C /path/to/RoboDojo apply /path/to/RLinf/contrib/robodojo_shared_world/runt
 
 使用 RoboDojo 环境中的 Python 运行 `python -m pytest -q`。环境侧验证不能代替相机、接触、success 和完整 PPO 验证。
 
-**已知严重问题：请勿启用 `shared_world_camera_mode: per_camera`。** 固定 pool 与 per-camera 同时启用时，warm reset 后的物体位置会在后续物理 tick 被写回；跨 lane 注入测试因注入位置被覆盖而无法判定过滤是否有效。cold reset 可通过，普通 public API smoke 无法发现此问题。isolated/shared 的 RGB 对照也尚未达到门槛。默认 `tiled` 模式不触发上述已观测的 per-camera 回归。
+**`shared_world_camera_mode: per_camera` 当前已由 public VectorEnv 拒绝。** 固定 pool 与 per-camera 同时启用时，warm reset 后的物体位置会在后续物理 tick 被写回；跨 lane 注入测试因注入位置被覆盖而无法判定过滤是否有效。cold reset 可通过，普通 public API smoke 无法发现此问题。isolated/shared 的 RGB 对照也尚未达到门槛。默认 `tiled` 模式不触发上述已观测的 per-camera 回归。
