@@ -427,16 +427,25 @@ index 74de3df..ce1c017 100644
  
      def get_real_endpose(self, robot, env_idx_list=None, is_relative=True):
 diff --git a/robodojo_runtime/_source/env/scene_manager/layout_manager.py b/robodojo_runtime/_source/env/scene_manager/layout_manager.py
-index a73dedc..0d7a05d 100644
+index a73dedc..3f76fe9 100644
 --- a/robodojo_runtime/_source/env/scene_manager/layout_manager.py
 +++ b/robodojo_runtime/_source/env/scene_manager/layout_manager.py
-@@ -148,12 +148,20 @@ class LayoutManager:
+@@ -148,25 +148,39 @@ class LayoutManager:
              "Ground": [ClutteredGenerator() for _ in range(self.num_envs)],
          }
  
 -    def load_saved_layout(self, env_idx):
 -        self._set_env_seed(env_idx)
-+    def load_saved_layout(self, env_idx, *, rigid_only=False, reseed=True):
++    @staticmethod
++    def get_saved_object_usd_path(object_type, category, instance):
++        model_id = instance["category_idx"]
++        usd_type = "Clutter" if instance.get("type") == "cluttered" else object_type
++        usd_path = f"{OBJECTS_PATH}/{usd_type}/{category}/{model_id:05d}/object.usdz"
++        if not os.path.exists(usd_path):
++            usd_path = f"{OBJECTS_PATH}/{object_type}/{category}/{model_id:05d}/object.usd"
++        return usd_path
++
++    def load_saved_layout(self, env_idx, *, rigid_only=False, reseed=True, rigid_paths=None):
 +        if reseed:
 +            self._set_env_seed(env_idx)
          env_config = deepcopy(self.saved_layouts[env_idx])
@@ -452,16 +461,60 @@ index a73dedc..0d7a05d 100644
 +        else:
 +            self.clear_layout_state([env_idx])
          for key, value in env_config.items():
-             if key in ["Rigid", "Dynamic", "Geometry", "Articulation", "Garment", "Fluid"]:
+-            if key in ["Rigid", "Dynamic", "Geometry", "Articulation", "Garment", "Fluid"]:
++            if key in OBJECT_CONFIG_TYPES:
                  for cat, inst_list in value.items():
+                     for inst in inst_list:
+                         cat_idx = inst.get("category_idx", None)
+-                        prim_path, inst_name = self._generate_object_paths(env_idx, cat, cat_idx, type=key.lower())
+-                        if key in ["Rigid", "Dynamic", "Garment", "Articulation", "Geometry", "Fluid"]:
+-                            if "type" in inst and inst["type"] == "cluttered":
+-                                usd_path = f"{OBJECTS_PATH}/Clutter/{cat}/{cat_idx:05d}/object.usdz"
+-                            else:
+-                                usd_path = f"{OBJECTS_PATH}/{key}/{cat}/{cat_idx:05d}/object.usdz"
+-                            if not os.path.exists(usd_path):
+-                                usd_path = f"{OBJECTS_PATH}/{key}/{cat}/{cat_idx:05d}/object.usd"
++                        paths = rigid_paths.get((cat, cat_idx)) if key == "Rigid" and rigid_paths else None
++                        if paths is None:
++                            paths = self._generate_object_paths(env_idx, cat, cat_idx, type=key.lower())
++                        prim_path, inst_name = paths
++                        usd_path = self.get_saved_object_usd_path(key, cat, inst)
+                         if "visual" in inst:
+                             visual_cfg = inst.get("visual")
+                             if isinstance(visual_cfg, DictConfig):
 diff --git a/robodojo_runtime/_source/env/scene_manager/objects/rigid.py b/robodojo_runtime/_source/env/scene_manager/objects/rigid.py
-index 0a2f092..1e7f0ff 100644
+index 0a2f092..6470dc3 100644
 --- a/robodojo_runtime/_source/env/scene_manager/objects/rigid.py
 +++ b/robodojo_runtime/_source/env/scene_manager/objects/rigid.py
-@@ -245,6 +245,21 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
+@@ -245,6 +245,46 @@ class RigidObject(SingleRigidPrim, SingleGeometryPrim):
          if self._default_angular_velocity is not None:
              self.set_angular_velocity(torch.tensor(self._default_angular_velocity))
  
++    def validate_reset_config(self, inst_config, usd_path):
++        """A pooled actor keeps its original USD, geometry and material properties."""
++        for field, current, requested in (
++            ("USD reference", self.usd_path, usd_path),
++            ("scale", tuple(self.scale), tuple(inst_config.get("scale", (1, 1, 1)))),
++            ("physics", self.physics_config, inst_config.get("physics", {})),
++            ("visual", self.visual_config, inst_config.get("visual", {})),
++            ("type", self.instance_config.get("type"), inst_config.get("type")),
++        ):
++            if current != requested:
++                raise ValueError(f"Shared reset cannot change {field} for pooled prim {self.prim_path}")
++
++    def rebind_saved_layout(self, inst_config):
++        """Refresh layout defaults for this prim while keeping its current physics state."""
++        self.instance_config = inst_config
++        self.visual_config = inst_config.get("visual", {})
++        self.physics_config = inst_config.get("physics", {})
++        self.default_pos = inst_config.get("default_pos", (0.0, 0.0, 0.0))
++        self.default_ori = inst_config.get("default_ori", (1.0, 0.0, 0.0, 0.0))
++        self.set_default_state(
++            position=np.asarray(self.default_pos, dtype=np.float32)
++            + np.asarray(self.env_origin, dtype=np.float32),
++            orientation=np.asarray(self.default_ori, dtype=np.float32),
++        )
++
 +    def park_for_reset(self):
 +        """Keep a pooled bottle away from active collision and camera space."""
 +        position = np.array(self.env_origin, dtype=np.float32)
@@ -481,11 +534,12 @@ index 0a2f092..1e7f0ff 100644
          self._rigid_prim_view.disable_gravities()
          self._geometry_prim_view.disable_collision()
 diff --git a/robodojo_runtime/_source/env/scene_manager/scene_manager.py b/robodojo_runtime/_source/env/scene_manager/scene_manager.py
-index 470619e..285746b 100644
+index 470619e..addca23 100644
 --- a/robodojo_runtime/_source/env/scene_manager/scene_manager.py
 +++ b/robodojo_runtime/_source/env/scene_manager/scene_manager.py
 @@ -1,5 +1,6 @@
- from collections.abc import Sequence
+-from collections.abc import Sequence
++from collections.abc import Mapping, Sequence
  from copy import deepcopy
 +import random
  from typing import Any, Dict, List
@@ -499,18 +553,60 @@ index 470619e..285746b 100644
          self._articulation_objects: List[Dict[str, ArticulationObject]] = [{} for _ in range(num_envs)]
          self._garment_objects: List[Dict[str, GarmentObject]] = [{} for _ in range(num_envs)]
          self._geometry_objects: List[Dict[str, GeometryObject]] = [{} for _ in range(num_envs)]
-@@ -191,6 +193,59 @@ class SceneManager:
+@@ -191,6 +193,99 @@ class SceneManager:
              if self._tables[env_idx] is not None:
                  self._tables[env_idx].relocate_offscreen()
  
++    def _active_rigid_models(self, env_id):
++        return {
++            (obj.model_name, obj.model_id): obj
++            for obj in self._rigid_and_dynamic_objects[env_id].values()
++        }
++
++    def validate_shared_rigid_layouts(self, env_ids, layouts):
++        """Check saved bottle records before changing live objects or layout records."""
++        for env_id, layout in zip(env_ids, layouts, strict=True):
++            pool = self._shared_rigid_pool[env_id] | self._active_rigid_models(env_id)
++            for category, records in layout["Rigid"].items():
++                for record in records:
++                    model = record["category_idx"]
++                    name = f"{category} {model} in lane {env_id}"
++                    scale = record.get("scale", (1, 1, 1))
++                    if not isinstance(scale, Sequence) or tuple(scale) != (1, 1, 1):
++                        raise ValueError(f"Shared reset requires unit scale for {name}")
++                    physics = record.get("physics", {})
++                    if (
++                        type(model) is not int
++                        or record.get("type") not in (None, "rigid")
++                        or not isinstance(physics, Mapping)
++                        or physics.get("type", "rigid") != "rigid"
++                        or record.get("category", category) != category
++                    ):
++                        raise ValueError(f"Shared reset requires catalog rigid topology for {name}")
++                    usd_path = self.layout_manager.get_saved_object_usd_path("Rigid", category, record)
++                    reference = record.get("usd_path", usd_path)
++                    if not isinstance(reference, str) or resolve_path(reference) != usd_path:
++                        raise ValueError(f"Shared reset requires the catalog USD reference for {name}")
++                    obj = pool.get((category, model))
++                    if obj is not None:
++                        config = DictConfig(record)
++                        deep_resolve_paths(config)
++                        obj.validate_reset_config(config, usd_path)
++
 +    def reload_selected_rigid(self, env_ids, layouts):
 +        """Rebind selected bottles without deleting live PhysX actors."""
++        self.validate_shared_rigid_layouts(env_ids, layouts)
 +        for env_id, layout in zip(env_ids, layouts, strict=True):
++            objects = self._rigid_and_dynamic_objects[env_id]
++            pool = self._shared_rigid_pool[env_id]
++            active = self._active_rigid_models(env_id)
++            pool.update(active)
++            rigid_paths = {key: (obj.prim_path, obj.instance_name) for key, obj in pool.items()}
 +            self.layout_manager.set_saved_layout(env_id, layout)
 +            config_key = f"env{env_id}"
 +            has_fixtures = self._tables[env_id] is not None
 +            config = self.layout_manager.load_saved_layout(
-+                env_id, rigid_only=has_fixtures, reseed=False,
++                env_id, rigid_only=has_fixtures, reseed=False, rigid_paths=rigid_paths,
 +            )
 +            if has_fixtures:
 +                self.config[config_key]["Rigid"] = config["Rigid"]
@@ -528,10 +624,6 @@ index 470619e..285746b 100644
 +                for obj in self._geometry_objects[env_id].values():
 +                    obj.apply_saved_pose()
 +
-+            objects = self._rigid_and_dynamic_objects[env_id]
-+            pool = self._shared_rigid_pool[env_id]
-+            active = {(obj.model_name, obj.model_id): obj for obj in objects.values()}
-+            pool.update(active)
 +            requested = {
 +                (category, record["category_idx"])
 +                for category, records in config["Rigid"].items()
@@ -540,7 +632,7 @@ index 470619e..285746b 100644
 +            for key in active.keys() - requested:
 +                active[key].park_for_reset()
 +            objects.clear()
-+            for category, records in config["Rigid"].items():
++            for category, records in self.config[config_key]["Rigid"].items():
 +                for record in records:
 +                    key = (category, record["category_idx"])
 +                    name = record["inst_name"]
@@ -549,6 +641,8 @@ index 470619e..285746b 100644
 +                        pool[key] = objects[name]
 +                    else:
 +                        obj = pool[key]
++                        deep_resolve_paths(record)
++                        obj.rebind_saved_layout(record)
 +                        if key not in active:
 +                            obj.activate_for_reset()
 +                        objects[name] = obj
@@ -1037,10 +1131,10 @@ index a7d2463..1a3a8ef 100644
              try:
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..9acaa31
+index 0000000..0855a46
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
-@@ -0,0 +1,395 @@
+@@ -0,0 +1,410 @@
 +"""One Isaac scene with independent RoboDojo episode boundaries."""
 +
 +from copy import deepcopy
@@ -1105,8 +1199,13 @@ index 0000000..9acaa31
 +    for actor in env.robot_manager.robot_key:
 +        data = actor.data
 +        view = actor.root_physx_view
-+        root = _as_numpy(data.root_state_w[lane])
-+        root[:3] -= origin
++        pose = _as_numpy(view.get_root_transforms()[lane])
++        # IsaacLab's root state uses a wxyz link pose and world-frame COM velocity.
++        root = np.concatenate((
++            pose[:3] - origin,
++            pose[[6, 3, 4, 5]],
++            _as_numpy(view.get_root_velocities()[lane]),
++        ))
 +        robots.append((
 +            root,
 +            _as_numpy(view.get_dof_positions()[lane]),
@@ -1281,7 +1380,7 @@ index 0000000..9acaa31
 +
 +    def _require_usable(self):
 +        if self._closed or not self._usable:
-+            raise RuntimeError("RoboDojo shared world is closed or needs to be recreated after a failed restore")
++            raise RuntimeError("RoboDojo shared world is closed or needs to be recreated after a failed reset or step")
 +
 +    def _require_initialized(self):
 +        self._require_usable()
@@ -1301,13 +1400,23 @@ index 0000000..9acaa31
 +            layout_ids = seeds
 +        layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
 +        fixtures = _validate_layouts(layouts, self._fixtures)
++        env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
 +
 +        if env.sim is None and len(lanes) == env.num_envs:
 +            # The first full reset has no live peers and can settle in place.
++            from utils.cluttered_generator import UnStableError
++
 +            by_lane = dict(zip(lanes, zip(layouts, seeds)))
 +            ordered_layouts, ordered_seeds = zip(*(by_lane[i] for i in range(env.num_envs)))
 +            self._fixtures = fixtures
-+            _reset_validated(env, ordered_layouts, list(ordered_seeds))
++            self._usable = False
++            try:
++                _reset_validated(env, ordered_layouts, list(ordered_seeds))
++            except UnStableError:
++                # Layout stability is checked after the saved fixture poses are applied.
++                self._usable = True
++                raise
++            self._usable = True
 +        else:
 +            states = _prepare_candidate(self.task_config, layouts, seeds)
 +            self._usable = False
@@ -1622,12 +1731,250 @@ index 0000000..8056919
 +    assert reward.final_check_list == [[[("final", {})]], [], [[("final", {})]], []]
 +    assert reward._gated_score_lst == [10, 0, 30, 0]
 +    assert reward.get_reward() == [1.0] * 4
+diff --git a/tests/test_shared_rigid_pool.py b/tests/test_shared_rigid_pool.py
+new file mode 100644
+index 0000000..d8cf5d3
+--- /dev/null
++++ b/tests/test_shared_rigid_pool.py
+@@ -0,0 +1,232 @@
++from copy import deepcopy
++import importlib.util
++from itertools import product
++from pathlib import Path
++import sys
++from types import ModuleType, SimpleNamespace
++
++import numpy as np
++from omegaconf import DictConfig
++import pytest
++import torch
++
++from robodojo_runtime import shared_world
++
++
++def bottle_layout(models, offset):
++    return {"Rigid": {"bottle": [
++        {
++            "category_idx": model,
++            "label": f"bottle{idx}",
++            "default_pos": [offset + idx, 0.1, 0.8],
++            "default_ori": [1.0, 0.0, 0.0, 0.0] if offset == 0 else [0.0, 0.0, 0.0, 1.0],
++            "scale": [1, 1, 1],
++            "physics": {"type": "rigid", "mass": 0.15},
++        }
++        for idx, model in enumerate(models)
++    ]}}
++
++
++@pytest.fixture
++def scene(monkeypatch, tmp_path):
++    source = Path(__file__).parents[1] / "robodojo_runtime" / "_source"
++    monkeypatch.syspath_prepend(str(source))
++    prims = {}
++
++    class Prim:
++        def __init__(self, reference):
++            self.reference = reference
++            self.visible = True
++
++        def IsValid(self):
++            return True
++
++        def GetStage(self):
++            return stage
++
++        def MakeInvisible(self):
++            self.visible = False
++
++        def MakeVisible(self):
++            self.visible = True
++
++    stage = SimpleNamespace(GetPrimAtPath=prims.get)
++
++    def add_reference(usd_path, prim_path):
++        assert prim_path not in prims
++        prims[prim_path] = Prim(usd_path)
++        return prims[prim_path]
++
++    class SingleGeometryPrim:
++        def __init__(self, **kwargs):
++            pass
++
++    class SingleRigidPrim:
++        def __init__(self, prim_path, translation, orientation, **kwargs):
++            self.prim_path = prim_path
++            self._rigid_prim_view = SimpleNamespace(
++                disable_gravities=lambda: setattr(self, "gravity", False),
++                enable_gravities=lambda: setattr(self, "gravity", True),
++            )
++            self.gravity = True
++            self.set_world_pose(np.add(translation, self.env_origin), orientation)
++
++        def set_world_pose(self, position, orientation=None):
++            self.position = np.array(position)
++            if orientation is not None:
++                self.orientation = np.array(orientation)
++
++        def set_default_state(self, **kwargs):
++            self.default_state = kwargs
++
++        def set_linear_velocity(self, velocity):
++            self.linear_velocity = velocity
++
++        def set_angular_velocity(self, velocity):
++            self.angular_velocity = velocity
++
++        def initialize(self, **kwargs):
++            self.initialized = True
++
++        def set_mass(self, mass):
++            pass
++
++        def apply_physics_material(self, **kwargs):
++            pass
++
++    def mock_module(name, **attrs):
++        module = ModuleType(name)
++        module.__dict__.update(attrs)
++        monkeypatch.setitem(sys.modules, name, module)
++
++    mock_module("isaacsim.core.prims", SingleRigidPrim=SingleRigidPrim, SingleGeometryPrim=SingleGeometryPrim)
++    mock_module("isaacsim.core.api.materials.physics_material", PhysicsMaterial=lambda **kwargs: object())
++    mock_module("isaacsim.core.simulation_manager", SimulationManager=SimpleNamespace(get_physics_sim_view=object))
++    mock_module("isaacsim.core.utils.prims", get_prim_at_path=prims.get, is_prim_path_valid=prims.__contains__, delete_prim=prims.pop)
++    mock_module("isaacsim.core.utils.stage", add_reference_to_stage=add_reference, get_current_stage=lambda: stage)
++    mock_module("isaacsim.core.utils.string", find_unique_string_name=lambda path, predicate: path)
++    mock_module("omni")
++    mock_module("omni.usd")
++    mock_module("pxr", Gf=None, Sdf=None, Usd=None, UsdGeom=SimpleNamespace(Imageable=lambda prim: prim))
++    mock_module("env.environment.isaac.isaac_rl_env", IsaacRLEnv=object)
++    for name, cls in {
++        "articulation": "ArticulationObject", "background": "Background", "dynamic": "DynamicObject",
++        "fluid": "FluidObject", "garment": "GarmentObject", "geometry": "GeometryObject",
++        "ground": "Ground", "light": "Light", "room": "Room", "table": "Table",
++    }.items():
++        mock_module(f"env.scene_manager.objects.{name}", **{cls: type(cls, (), {})})
++    mock_module("env.scene_manager.objects.primitives", PRIMITIVE_MAP={})
++
++    def load_source(name):
++        spec = importlib.util.spec_from_file_location(name, source.joinpath(*name.split(".")).with_suffix(".py"))
++        module = importlib.util.module_from_spec(spec)
++        monkeypatch.setitem(sys.modules, name, module)
++        spec.loader.exec_module(module)
++        return module
++
++    layout = load_source("env.scene_manager.layout_manager")
++    monkeypatch.setattr(layout, "OBJECTS_PATH", str(tmp_path))
++    monkeypatch.setattr(layout, "load_object_metadata", lambda path, model: {
++        "geometry": {"oriented_bbox": {"vertices": np.array(list(product([0, 1], repeat=3))) + model}}
++    })
++    load_source("env.scene_manager.objects.rigid")
++    SceneManager = load_source("env.scene_manager.scene_manager").SceneManager
++    manager = SceneManager(4, torch.device("cpu"), 5, DictConfig({}), DictConfig({}))
++    manager.env_origins = torch.tensor([[0, 0, 0], [0, 5, 0], [5, 0, 0], [5, 5, 0]])
++    manager.sim = SimpleNamespace(scene=SimpleNamespace(env_origins=manager.env_origins))
++    return manager
++
++
++def spawn_cold_bottles(scene, lane, layout):
++    scene._tables[lane] = object()
++    manager = scene.layout_manager
++    manager.set_saved_layout(lane, layout)
++    scene.config[f"env{lane}"] = manager.load_saved_layout(lane, reseed=False)
++    scene.spawn_scene_objects(lane)
++    for obj in scene.pending_initialization:
++        obj.initialize()
++    scene.pending_initialization.clear()
++
++
++def test_pool_reuses_actual_paths_and_refreshes_saved_defaults(scene):
++    layout0 = bottle_layout([41, 60, 25, 22], 0)
++    layout3 = bottle_layout([5, 22, 50, 25], 1)
++    spawn_cold_bottles(scene, 0, layout0)
++    spawn_cold_bottles(scene, 3, layout0)
++    manager = scene.layout_manager
++    peer_records = manager.get_layout_records(0, "Rigid")
++    original = {obj.model_id: obj for obj in scene._rigid_and_dynamic_objects[3].values()}
++
++    env = SimpleNamespace(
++        env_origins=scene.env_origins, scene_manager=scene,
++        robot_manager=SimpleNamespace(robot_key=[]),
++        camera_manager=SimpleNamespace(cameras_xform=[[] for _ in range(4)]),
++    )
++    for layout in (layout3, layout0):
++        scene.reload_selected_rigid([3], [layout])
++        bodies = shared_world._active_rigid_bodies(scene, 3)
++        settled = {
++            key: (np.array([0.01, 0.02, 0.03]), np.array([1.0, 0.0, 0.0, 0.0]), np.zeros(3), np.zeros(3))
++            for key in bodies
++        }
++        shared_world._restore_state(env, 3, (settled, [], []))
++
++        for record in manager.get_layout_records(3, "Rigid"):
++            model = record["category_idx"]
++            name = manager.get_instance_name(3, record["label"])
++            obj = manager.get_scene_object(3, name)
++            assert obj is bodies[record["label"], model]
++            assert record["prim_path"] == obj.prim_path
++            assert name == record["inst_name"] == obj.instance_name
++            assert record["usd_path"] == scene.stage.GetPrimAtPath(obj.prim_path).reference
++            assert obj.instance_config == DictConfig(record)
++            authored = next(item for item in layout["Rigid"]["bottle"] if item["category_idx"] == model)
++            assert list(obj.default_pos) == authored["default_pos"]
++            assert list(obj.default_ori) == authored["default_ori"]
++            np.testing.assert_allclose(obj.position - obj.env_origin, settled[record["label"], model][0])
++            np.testing.assert_array_equal(manager.get_instance_bbox_vertices(name, 3)[0], [model] * 3)
++            assert obj.gravity and scene.stage.GetPrimAtPath(obj.prim_path).visible
++            if model in original:
++                assert obj is original[model]
++                np.testing.assert_allclose(obj.default_state["position"], np.add(obj.env_origin, authored["default_pos"]))
++                np.testing.assert_array_equal(obj.default_state["orientation"], authored["default_ori"])
++
++        active_models = {(obj.model_name, obj.model_id) for obj in bodies.values()}
++        parked = set(scene._shared_rigid_pool[3]) - active_models
++        for key in parked:
++            obj = scene._shared_rigid_pool[3][key]
++            assert obj.instance_name not in manager.instance_type_by_env[3]
++            assert not obj.gravity and not scene.stage.GetPrimAtPath(obj.prim_path).visible
++        assert manager.get_layout_records(0, "Rigid") is peer_records
++
++    assert len(scene._shared_rigid_pool[3]) == 6
++
++
++@pytest.mark.parametrize(("lane", "change", "message"), [
++    (1, {"scale": [2, 2, 2]}, "requires unit scale"),
++    (3, {"physics": {"type": "rigid", "mass": 0.25}}, "cannot change physics"),
++    (3, {"visual": {"visible": False}}, "cannot change visual"),
++    (3, {"physics": {"type": "geometry"}}, "requires catalog rigid topology"),
++    (3, {"type": "cluttered"}, "requires catalog rigid topology"),
++    (3, {"category_idx": False}, "requires catalog rigid topology"),
++    (3, {"usd_path": "/some/other.usd"}, "requires the catalog USD reference"),
++    (3, {"usd_path": 42}, "requires the catalog USD reference"),
++])
++def test_unsupported_rigid_change_preserves_all_layout_records(scene, lane, change, message):
++    layout0 = bottle_layout([41, 60, 25, 22], 0)
++    layout3 = bottle_layout([5, 22, 50, 25], 1)
++    spawn_cold_bottles(scene, 0, layout0)
++    spawn_cold_bottles(scene, 3, layout0)
++    scene.reload_selected_rigid([3], [layout3])
++    active = [objects.copy() for objects in scene._rigid_and_dynamic_objects]
++    records = deepcopy(scene.layout_manager.get_layout_records(3, "Rigid"))
++    mutated = deepcopy(layout0)
++    mutated["Rigid"]["bottle"][0].update(change)
++
++    with pytest.raises(ValueError, match=message):
++        scene.reload_selected_rigid([0, lane], [layout3, mutated])
++
++    assert scene._rigid_and_dynamic_objects == active
++    assert scene.layout_manager.saved_layouts[0] is layout0
++    assert scene.layout_manager.saved_layouts[3] is layout3
++    assert scene.layout_manager.get_layout_records(3, "Rigid") == records
 diff --git a/tests/test_shared_world.py b/tests/test_shared_world.py
 new file mode 100644
-index 0000000..83f4e67
+index 0000000..315d040
 --- /dev/null
 +++ b/tests/test_shared_world.py
-@@ -0,0 +1,177 @@
+@@ -0,0 +1,347 @@
 +import multiprocessing
 +import threading
 +from types import SimpleNamespace
@@ -1780,10 +2127,80 @@ index 0000000..83f4e67
 +    shared_world._verify_state(None, 3, incoming)
 +
 +
-+def test_failed_candidate_keeps_episode_bookkeeping(monkeypatch):
++@pytest.mark.parametrize("corruption", [None, "position", "velocity"])
++def test_reset_readback_uses_physx_root_for_selected_lane(corruption):
++    lane = 3
++    origins = np.array([[0, 0, 0], [0, 4, 0], [4, 0, 0], [4, 4, 0]])
++    position = np.array([0.2, -0.3, 0.4])
++    rotation = np.array([4, 1, 2, 3]) / np.sqrt(30)
++    velocity = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
++    root = np.concatenate((position, rotation, velocity))
++    cached_root = np.zeros((4, 13))
++    cached_root[lane] = root
++    cached_root[lane, :3] += origins[lane]
++    raw_pose = np.zeros((4, 7))
++    raw_pose[lane] = np.concatenate((position + origins[lane], -rotation[[1, 2, 3, 0]]))
++    raw_velocity = np.zeros((4, 6))
++    raw_velocity[lane] = velocity
++    if corruption == "position":
++        raw_pose[lane, 0] += 0.5
++    elif corruption == "velocity":
++        raw_velocity[lane, 5] += 0.5
++
++    joint_buffer = np.arange(8, dtype=float).reshape(4, 2)
++    actor = SimpleNamespace(
++        data=SimpleNamespace(
++            root_state_w=cached_root,
++            joint_pos_target=joint_buffer + 2,
++            joint_vel_target=joint_buffer + 3,
++            joint_effort_target=joint_buffer + 4,
++        ),
++        root_physx_view=SimpleNamespace(
++            get_root_transforms=lambda: raw_pose,
++            get_root_velocities=lambda: raw_velocity,
++            get_dof_positions=lambda: joint_buffer,
++            get_dof_velocities=lambda: joint_buffer + 1,
++        ),
++    )
++    env = SimpleNamespace(
++        env_origins=origins,
++        scene_manager=SimpleNamespace(
++            layout_manager=SimpleNamespace(get_layout_records=lambda lane, kind: []),
++        ),
++        robot_manager=SimpleNamespace(robot_key=[actor]),
++        camera_manager=SimpleNamespace(cameras_xform=[[], [], [], []]),
++    )
++    expected = ({}, [(root, *(joint_buffer[lane] + i for i in range(5)))], [])
++
++    if corruption is None:
++        _, robots, _ = shared_world._export_state(env, lane)
++        np.testing.assert_allclose(robots[0][0], np.concatenate((position, -rotation, velocity)))
++        shared_world._verify_state(env, lane, expected)
++    else:
++        with pytest.raises(RuntimeError, match="Shared lane 3 diverged.*robot 0 component 0"):
++            shared_world._verify_state(env, lane, expected)
++
++
++@pytest.mark.parametrize("rejection", ["layout", "candidate"])
++def test_reset_preflight_failure_keeps_episode_bookkeeping(monkeypatch, rejection):
++    calls = []
++
++    def validate(lanes, layouts):
++        assert lanes == [3, 1]
++        assert layouts == [7, 5]
++        calls.append("layout")
++        if rejection == "layout":
++            raise ValueError("unsupported bottle scale")
++
++    def prepare(config, layouts, seeds):
++        assert layouts == seeds == [7, 5]
++        calls.append("candidate")
++        raise RuntimeError("UnStableError")
++
 +    scene = object.__new__(shared_world.SharedWorld)
 +    scene.env = SimpleNamespace(
 +        num_envs=4, sim=object(), seed_manager=SimpleNamespace(get_seed_scene_info=lambda seed: seed),
++        scene_manager=SimpleNamespace(validate_shared_rigid_layouts=validate),
 +    )
 +    scene._closed = False
 +    scene._usable = True
@@ -1794,14 +2211,114 @@ index 0000000..83f4e67
 +    scene.task_config = {}
 +    scene._fixtures = None
 +    monkeypatch.setattr(shared_world, "_validate_layouts", lambda layouts, fixtures: None)
-+
-+    def reject(config, layouts, seeds):
-+        assert layouts == seeds == [7, 5]
-+        raise RuntimeError("UnStableError")
-+
-+    monkeypatch.setattr(shared_world, "_prepare_candidate", reject)
-+    with pytest.raises(RuntimeError, match="UnStableError"):
-+        scene.reset([3, 1], [7, 5])
++    monkeypatch.setattr(shared_world, "_prepare_candidate", prepare)
++    if rejection == "layout":
++        with pytest.raises(ValueError, match="unsupported bottle scale"):
++            scene.reset([3, 1], [7, 5])
++        assert calls == ["layout"]
++    else:
++        with pytest.raises(RuntimeError, match="UnStableError"):
++            scene.reset([3, 1], [7, 5])
++        assert calls == ["layout", "candidate"]
 +    assert scene._usable
 +    assert scene._truncated == [True, False, False, True]
 +    assert scene._last_obs == [0, 1, 2, 3]
++
++
++@pytest.fixture
++def cold_world(monkeypatch):
++    monkeypatch.syspath_prepend(str(bridge.source_root()))
++
++    def noop(*args):
++        pass
++
++    class Task:
++        def reset(self, *, seed):
++            assert seed == [0, 3]
++            self.sim = object()
++            self.fixture_poses = ["offscreen", "offscreen"]
++
++    class Collect(Task):
++        pass
++
++    def layout(seed):
++        models = {0: (0, 2, 22, 25), 3: (5, 22, 25, 41)}[seed]
++        return {
++            "Rigid": {"bottle": [
++                {"label": f"bottle{i}", "category_idx": model} for i, model in enumerate(models)
++            ]},
++            "Geometry": {}, "Room": {}, "Table": {"static": True}, "Ground": {}, "Background": {},
++        }
++
++    world = object.__new__(shared_world.SharedWorld)
++    world.env = env = Collect()
++    env.num_envs = 2
++    env.sim = None
++    env.seed_manager = SimpleNamespace(get_seed_scene_info=layout)
++    env.traj_recorder = SimpleNamespace(reset_all=noop)
++    env.scene_manager = SimpleNamespace(
++        layout_manager=SimpleNamespace(set_saved_layout=noop), validate_shared_rigid_layouts=noop,
++    )
++    env.obs_manager = SimpleNamespace(reset=noop)
++    env.robot_manager = SimpleNamespace(set_origin_endpose=noop, set_robot_init_state=noop)
++    env.reward_manager = SimpleNamespace(init_state=noop)
++    env.run_reward = noop
++    world.random = False
++    world.task_config = {}
++    world._fixtures = None
++    world._closed = False
++    world._usable = True
++    world._initialized = [False, False]
++    world._terminated = [False, False]
++    world._truncated = [False, False]
++    world._last_obs = [None, None]
++    return world
++
++
++def test_cold_reset_before_saved_poses_failure_requires_recreation(cold_world, monkeypatch):
++    def fail_before_saved_poses():
++        raise RuntimeError("failed before applying saved poses")
++
++    cold_world.env.setup_scene = fail_before_saved_poses
++    monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *args: [])
++    monkeypatch.setattr(cold_world, "_apply_reset", lambda *args: None)
++
++    with pytest.raises(RuntimeError, match="failed before applying saved poses"):
++        cold_world.reset([1, 0], [3, 0])
++    assert cold_world.env.fixture_poses == ["offscreen", "offscreen"]
++    assert cold_world._initialized == [False, False]
++
++    with pytest.raises(RuntimeError, match="needs to be recreated"):
++        cold_world.reset([1, 0], [3, 0])
++    with pytest.raises(RuntimeError, match="needs to be recreated"):
++        cold_world.get_obs()
++    with pytest.raises(RuntimeError, match="needs to be recreated"):
++        cold_world.step(None)
++    assert cold_world._initialized == [False, False]
++
++
++@pytest.mark.parametrize("all_unstable", [False, True])
++def test_cold_reset_stability_rejection_allows_retry(cold_world, monkeypatch, all_unstable):
++    from utils.cluttered_generator import UnStableError
++
++    def check_saved_layout():
++        cold_world.env.fixture_poses = ["saved", "saved"]
++        if all_unstable:
++            raise UnStableError("All scene Unstable Error!")
++        cold_world.env.success[1] = False
++
++    cold_world.env.setup_scene = check_saved_layout
++    with pytest.raises(UnStableError):
++        cold_world.reset([1, 0], [3, 0])
++    assert cold_world._initialized == [False, False]
++    assert cold_world._fixtures["Table"] == {"static": True}
++
++    def apply_candidate(lanes, layouts, seeds, states):
++        assert lanes == [1, 0]
++        assert seeds == [3, 0]
++        assert cold_world.env.fixture_poses == ["saved", "saved"]
++
++    monkeypatch.setattr(shared_world, "_prepare_candidate", lambda *args: [])
++    monkeypatch.setattr(cold_world, "_apply_reset", apply_candidate)
++    cold_world.reset([1, 0], [3, 0])
++    assert cold_world._initialized == [True, True]
