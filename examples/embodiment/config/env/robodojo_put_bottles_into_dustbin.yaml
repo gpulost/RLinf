@@ -44,6 +44,8 @@ task_config:
   cuda_device: 0
   # The runtime validates and concatenates these four action groups.
   action_dims: [6, 6, 1, 1]
+  # One World per stage when supported by the installed runtime.
+  shared_world: false
   random: False
   max_episode_steps: ${..max_episode_steps}
   save_dir: ${runner.logger.log_path}

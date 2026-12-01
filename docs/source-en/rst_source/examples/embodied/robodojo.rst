@@ -220,6 +220,12 @@ RoboDojo supports Linux x86_64 with an NVIDIA CUDA GPU (CPU-only, macOS, and AMD
 
    - **Scale up parallel environments**: the default runs one environment; once verified, scale up with Hydra overrides such as ``env.eval.total_num_envs=4``, ``cluster.component_placement.env=0-3``, and ``cluster.component_placement.rollout=0-3``.
 
+   - **Shared World (in development).** The Hydra override ``env.train.task_config.shared_world=true`` requests one World per training stage. Use ``env.eval.task_config.shared_world=true`` for evaluation. Both default to ``false``. The pinned runtime lacks shared World support, so RLinf rejects either override with that runtime.
+
+     With 64 training envs, one env worker per GPU on eight GPUs, and ``rollout.pipeline_stage_num=2``, each GPU has two training stages with four lanes each. Shared World mode requests one World for each stage. If validation is enabled, it creates a separate set of stage environments.
+
+     The shared runtime must preserve per-lane actions, rewards, termination, and executed action counts. Auto-reset sends only the finished lane IDs to the runtime and keeps their final observations and metrics for training. Simulator isolation and end-to-end training still need verification.
+
    - **ModelScope mirror download**: install ``modelscope>=1.40.0`` with ``uv pip install "modelscope>=1.40.0"`` and run ``modelscope download`` with the same ``--repo-type dataset``, ``--local-dir``, and ``--include`` flags.
 
    - **Verify package and CUDA imports** (without starting Isaac Sim):
@@ -263,6 +269,6 @@ Launch TensorBoard with ``tensorboard --logdir ./logs --port 6006`` and watch ``
       * - ``Assets``, ``cam_head``, or task layouts are missing
         - Verify that ``ROBODOJO_ASSETS_ROOT`` points to the parent of ``Assets/`` and that all four required subdirectories exist. Remove incomplete downloads and download them again.
       * - GPU memory is insufficient
-        - Set the environment count to one and stop other evaluation or inference processes. RoboDojo starts a separate Isaac Sim process per parallel environment, so multi-environment counts depend on measured per-scene memory use.
+        - Set the environment count to one and stop other evaluation or inference processes. In the default mode, RoboDojo starts a separate Isaac Sim process per parallel environment, so multi-environment counts depend on measured per-scene memory use.
       * - GPU memory remains allocated after exit
         - Call ``env.close()`` from a ``try/finally`` block. The RoboDojo adapter supports a complete close and recreate, not suspend and resume.
