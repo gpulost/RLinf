@@ -1,6 +1,6 @@
 # RoboDojo shared World：开发中
 
-RLinf 分支基于 PR #1930 的 head `7e9e09da76c40f69cf8d121bf4f820b0a07a1f24`。`runtime.patch` 针对独立 RoboDojo runtime 基线 `6d76a0c4a49a7a47bf5ee3924de2ccd7ecb8a8b7`，对应开发快照 `cdeb28be511cc9d36995fdb7f5e040b306bc6761`；它用于在 RLinf fork 审阅和复现 runtime 变更，不要应用到 RLinf checkout。
+RLinf 分支基于 PR #1930 的 head `7e9e09da76c40f69cf8d121bf4f820b0a07a1f24`。`runtime.patch` 针对独立 RoboDojo runtime 基线 `6d76a0c4a49a7a47bf5ee3924de2ccd7ecb8a8b7`，对应开发快照 `cd8334c3342235d3f1f6143cb75b0ffe93b97ceb`；它用于在 RLinf fork 审阅和复现 runtime 变更，不要应用到 RLinf checkout。
 
 该开发快照已实现 opt-in shared World、同步多 lane step 和使用独立 candidate 准备初态的 selective reset。当前只针对 Put Bottles Into Dustbin、ARX-X5、CPU PhysX 路径进行探索。shared World 的 GPU 绑定依赖 Linux Landlock、NVIDIA 标准设备节点和 Vulkan ICD；已在本任务 AIHC Job 的单卡双 Ray stage 验证。4 lane 和双 stage 环境侧 smoke 已运行；reset 修复后，4 lane public API 的 cold reset、partial reset 和 terminal latch 已再次通过；isolated/shared 相机像素对照未通过，跨 lane 碰撞注入测试存在未解决问题，真实抓持、成功轨迹及包含模型的 8 卡端到端 PPO 尚未验证。提前终止 action chunk 的 PPO mask 已通过 CPU 回归，真实 DM05 和分布式训练仍待验证。**不要将该快照用于正式训练。** RLinf 的默认路径保持原有行为。
 
