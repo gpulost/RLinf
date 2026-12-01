@@ -840,6 +840,9 @@ def test_robodojo_and_robolab_training_recipes_compose(
         assert cfg.actor.model.openpi_data.norm_stats_path.endswith(
             "assets/droid/norm_stats.json"
         )
+    else:
+        assert cfg.env.train.task_config.shared_world is False
+        assert cfg.env.eval.task_config.shared_world is False
     samples = (
         cfg.env.train.total_num_envs
         * cfg.env.train.rollout_epoch
@@ -1141,54 +1144,211 @@ def test_robolab_process_done_flags_and_partial_reset_contract():
     assert multi_res["observation"]["states"][1, 0].item() == 3.0
 
 
-def test_robodojo_chunk_exposes_execution_mask_and_auto_reset():
-    from types import MethodType
-
+@pytest.mark.parametrize("shared_world", [None, "false", 1])
+def test_robodojo_shared_world_requires_a_boolean(shared_world):
     from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
 
-    env = object.__new__(RoboDojoEnv)
-    env.num_envs = 2
-    env.auto_reset = True
-    env._done = torch.zeros(2, dtype=torch.bool)
-    env.cfg = OmegaConf.create({"video_cfg": {"save_video": False}, "is_eval": False})
-    obs = {"states": torch.zeros(2, 14)}
-    info = {"executed_steps": np.array([2, 3])}
-
-    env.step = MethodType(
-        lambda self, actions, auto_reset=False: (
-            obs,
-            torch.tensor([1.0, 0.0]),
-            torch.tensor([True, False]),
-            torch.tensor([False, False]),
-            info,
-        ),
-        env,
+    cfg = OmegaConf.load(
+        "examples/embodiment/config/env/robodojo_put_bottles_into_dustbin.yaml"
     )
+    cfg.seeds_path = None
+    cfg.task_config.random = True
+    cfg.task_config.shared_world = shared_world
 
-    def auto_reset(self, dones, final_obs, final_info):
-        return {"states": torch.ones(2, 14)}, {
-            "final_observation": final_obs,
-            "final_info": final_info,
-            "_final_observation": dones,
-            "_final_info": dones,
-        }
+    with pytest.raises(
+        ValueError, match=r"task_config\.shared_world must be a boolean"
+    ):
+        RoboDojoEnv(
+            cfg, num_envs=4, seed_offset=0, total_num_processes=1, worker_info=None
+        )
 
-    env._auto_reset = MethodType(auto_reset, env)
-    observations, rewards, terminations, truncations, infos = env.chunk_step(
-        np.zeros((2, 3, 14), dtype=np.float32)
+
+@pytest.mark.parametrize(
+    "task_config", [{}, {"shared_world": False}, {"shared_world": True}]
+)
+def test_robodojo_shared_world_checks_runtime_before_construction(
+    task_config, monkeypatch
+):
+    import sys
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoProcess
+
+    constructed = []
+
+    def legacy_vector_env(**kwargs):
+        constructed.append(kwargs)
+
+    monkeypatch.setitem(
+        sys.modules,
+        "robodojo_runtime.bridge",
+        SimpleNamespace(VectorEnv=legacy_vector_env),
     )
+    actor_cls = RoboDojoProcess.__ray_metadata__.modified_class
+    seeds = [1, 2, 3, 4]
+    if task_config.get("shared_world"):
+        with pytest.raises(
+            RuntimeError, match=r"VectorEnv\.supports_shared_world=True"
+        ):
+            actor_cls(task_config, 4, seeds)
+        assert not constructed
+    else:
+        actor_cls(task_config, 4, seeds)
+        assert constructed == [
+            {"task_config": task_config, "n_envs": 4, "env_seeds": seeds}
+        ]
 
-    assert rewards.tolist() == [[0, 0, 1], [0, 0, 0]]
-    assert terminations.tolist() == [
-        [False, False, True],
-        [False, False, False],
-    ]
-    assert not truncations.any()
-    assert observations[0]["states"].eq(1).all()
-    assert "executed_mask" not in infos[0]
-    assert infos[0]["valid_action_mask"].tolist() == [
-        [True, True, False],
+
+def test_robodojo_shared_world_stage_and_auto_reset_routing(monkeypatch):
+    import sys
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from hydra import compose, initialize_config_dir
+
+    from rlinf.envs.sim.robodojo import robodojo_env
+    from rlinf.scheduler.hardware.accelerators.accelerator import AcceleratorType
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "7")
+    monkeypatch.delenv("ROBODOJO_ASSETS_ROOT", raising=False)
+    with initialize_config_dir(
+        config_dir=str(root / "examples/embodiment/config"), version_base=None
+    ):
+        cfg = compose(
+            config_name="robodojo_put_bottles_into_dustbin_ppo_openpi_pi05",
+            overrides=[
+                "env.train.task_config.shared_world=true",
+                "env.train.total_num_envs=64",
+                "env.train.assets_path=null",
+                "env.train.use_custom_reward=false",
+                "rollout.pipeline_stage_num=2",
+                "actor.model.num_action_chunks=3",
+            ],
+        )
+    assert cfg.env.eval.task_config.shared_world is False
+
+    bridges = []
+    actor_options = []
+
+    class SharedVectorEnv:
+        supports_shared_world = True
+
+        def __init__(self, task_config, n_envs, env_seeds):
+            self.task_config = task_config
+            self.initial_seeds = env_seeds
+            self.states = np.zeros(n_envs, dtype=np.float32)
+            self.resets = []
+            self.actions = []
+            bridges.append(self)
+
+        def reset(self, env_idx=None, env_seeds=None):
+            self.resets.append((env_idx, env_seeds))
+            self.states[slice(None) if env_idx is None else env_idx] = 0
+
+        def get_obs(self):
+            return [
+                {
+                    "full_image": np.zeros((2, 2, 3), dtype=np.uint8),
+                    "state": np.full(14, state, dtype=np.float32),
+                    "instruction": "Place the bottle in the dustbin.",
+                }
+                for state in self.states
+            ]
+
+        def step(self, actions):
+            self.actions.append(actions)
+            self.states[:] = actions[:, 0, 0]
+            return (
+                self.get_obs(),
+                [0.25, 0.5, 0.75, 1.0],
+                [False, True, False, False],
+                [False, False, False, True],
+                [{"executed_steps": n} for n in [3, 1, 3, 2]],
+            )
+
+    monkeypatch.setitem(
+        sys.modules,
+        "robodojo_runtime.bridge",
+        SimpleNamespace(VectorEnv=SharedVectorEnv),
+    )
+    actor_cls = robodojo_env.RoboDojoProcess.__ray_metadata__.modified_class
+
+    def start_actor(*args):
+        actor = actor_cls(*args)
+        return SimpleNamespace(
+            **{
+                name: SimpleNamespace(remote=getattr(actor, name))
+                for name in ("ready", "reset", "get_obs", "step")
+            }
+        )
+
+    def options(**kwargs):
+        actor_options.append(kwargs)
+        return SimpleNamespace(remote=start_actor)
+
+    monkeypatch.setattr(robodojo_env.RoboDojoProcess, "options", options)
+    monkeypatch.setattr(
+        robodojo_env.ray,
+        "get_runtime_context",
+        lambda: SimpleNamespace(get_node_id=lambda: "a" * 56),
+    )
+    monkeypatch.setattr(robodojo_env.ray, "get", lambda value: value)
+
+    worker = object.__new__(EnvWorker)
+    worker.cfg = cfg
+    worker.stage_num = cfg.rollout.pipeline_stage_num
+    worker.train_assignment = EnvLayout(cfg.env.train, 8, "env.train").assign(7)
+    worker.model_cfg = cfg.actor.model
+    worker._worker_info = None
+    worker._accelerator_type = AcceleratorType.NO_ACCEL
+    worker._timer_metrics = {}
+    worker.enable_train = True
+    worker.enable_eval = False
+    worker.train_enable_offload = False
+    worker.use_external_reward_model = False
+    worker.enable_online_lerobot = True
+    worker.last_obs_list = []
+    worker.last_intervened_info_list = []
+    worker.env_list = worker._setup_env_and_wrappers(
+        worker.train_assignment, num_envs_per_stage=4, insert_delay=True
+    )
+    worker._init_env()
+
+    assert len(bridges) == len({opts["name"] for opts in actor_options}) == 2
+    assert [env.seed_offset for env in worker.env_list] == [14, 15]
+    assert all(env.total_num_processes == 16 for env in worker.env_list)
+    for bridge, opts in zip(bridges, actor_options):
+        assert bridge.task_config["shared_world"] is True
+        assert len(bridge.initial_seeds) == len(bridge.states) == 4
+        assert bridge.resets == [(None, bridge.initial_seeds)]
+        assert opts["scheduling_strategy"].node_id == "a" * 56
+        assert opts["runtime_env"]["env_vars"]["CUDA_VISIBLE_DEVICES"] == "7"
+
+    actions = np.arange(1, 169, dtype=np.float32).reshape(4, 3, 14)
+    output, metrics, payload = worker.env_interact_step(actions, stage_id=1)
+
+    assert not bridges[0].actions
+    assert bridges[0].resets == [(None, bridges[0].initial_seeds)]
+    assert bridges[1].resets[-1] == ([1, 3], bridges[1].initial_seeds)
+    np.testing.assert_array_equal(
+        bridges[1].actions[0], actions[..., [*range(6), *range(7, 13), 6, 13]]
+    )
+    assert output.final_obs["states"][:, 0].tolist() == [1.0, 43.0, 85.0, 127.0]
+    assert output.obs["states"][:, 0].tolist() == [1.0, 0.0, 85.0, 0.0]
+    assert output.transition.rewards[:, -1].tolist() == [0.25, 0.5, 0.75, 1.0]
+    assert output.transition.terminations[:, -1].tolist() == [False, True, False, False]
+    assert output.transition.truncations[:, -1].tolist() == [False, False, False, True]
+    assert output.env_infos["_final_observation"].tolist() == [False, True, False, True]
+    assert metrics["return"].tolist() == [0.5, 1.0]
+    assert worker.env_list[1].elapsed_steps.tolist() == [3, 0, 3, 0]
+    assert payload["valid_action_mask"].tolist() == [
         [True, True, True],
+        [True, False, False],
+        [True, True, True],
+        [True, True, False],
     ]
 
 
