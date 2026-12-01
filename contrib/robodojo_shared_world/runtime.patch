@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 2d2f2e5..09eaaa0 100644
+index 2d2f2e5..000e395 100644
 --- a/README.md
 +++ b/README.md
-@@ -108,13 +108,83 @@ Observations include `full_image`, optional wrist images, flat `state`,
+@@ -108,13 +108,90 @@ Observations include `full_image`, optional wrist images, flat `state`,
  Step returns observations, chunk-total rewards, latched termination/truncation
  arrays of shape `(N,)`, and per-slot info dictionaries. It never auto-resets.
  
@@ -81,7 +81,14 @@ index 2d2f2e5..09eaaa0 100644
 +termination grace followed by up to three seconds for kill and reaping.
 +If a candidate exhausts its bounded camera-readiness attempts, the runtime
 +reaps it and tries one fresh candidate with the same layouts and seeds within
-+the remaining candidate budget. Other candidate errors are not retried.
++the remaining candidate budget. Other errors do not trigger a camera rebuild.
++For `random=true`, a candidate with a confirmed unstable layout resamples only
++the failed lanes, using temporary lane RNGs. At most eight layout selections
++are tried under the same candidate deadline; each selection may itself use one
++camera-readiness rebuild, for at most sixteen candidate processes. Successful
++reset commits the selected RNG states; exhaustion reports an unstable scene and
++leaves the live scene and its lane RNGs unchanged. Fixed-layout resets do not
++resample layouts inside the runtime.
 +
 +`VectorEnv.close()` lets an idle worker acknowledge close before Kit teardown.
 +Close during an active call cancels the call and reaps the worker tree.
@@ -2575,13 +2582,14 @@ index 0000000..41b4e36
 +        raise RuntimeError(f"MDL binding mismatch for {prim_path}: expected {material_path}")
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..f5cc4f7
+index 0000000..c39be8e
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
-@@ -0,0 +1,613 @@
+@@ -0,0 +1,664 @@
 +"""One Isaac scene with independent RoboDojo episode boundaries."""
 +
 +from copy import deepcopy
++import logging
 +import multiprocessing
 +import os
 +import random
@@ -2613,10 +2621,22 @@ index 0000000..f5cc4f7
 +_CAMERA_READY_TIMEOUT = 30
 +_CAMERA_READY_ATTEMPTS = 20
 +_BOTTLE_MODELS = {0, 2, 5, 22, 25, 41, 50, 55, 59, 60}
++_RANDOM_STABILITY_ATTEMPTS = 8
++logger = logging.getLogger(__name__)
 +
 +
 +class _CandidateCleanupError(RuntimeError):
 +    pass
++
++
++class _CandidateUnstable(RuntimeError):
++    def __init__(self, lanes, detail):
++        super().__init__(detail)
++        self.lanes = tuple(lanes)
++
++
++class RandomSceneUnstableExhausted(RuntimeError):
++    """Random scene selection exhausted its stability budget."""
 +
 +
 +def _as_numpy(value):
@@ -2628,10 +2648,16 @@ index 0000000..f5cc4f7
 +def _reset_validated(env, layouts, seeds):
 +    from utils.cluttered_generator import UnStableError
 +
-+    _reset_layouts(env, layouts, seeds, retry_candidate_camera=True)
++    try:
++        _reset_layouts(env, layouts, seeds, retry_candidate_camera=True)
++    except UnStableError as error:
++        unstable = [i for i, success in enumerate(env.success) if not success]
++        if unstable:
++            raise _CandidateUnstable(unstable, traceback.format_exc()) from error
++        raise
 +    unstable = [i for i, success in enumerate(env.success) if not success]
 +    if unstable:
-+        raise UnStableError(f"Unstable scene in reset candidate lanes {unstable}")
++        raise _CandidateUnstable(unstable, f"UnStableError: Unstable scene in reset candidate lanes {unstable}")
 +
 +
 +def _active_rigid_bodies(scene, lane):
@@ -2695,6 +2721,8 @@ index 0000000..f5cc4f7
 +            for lane in range(len(seeds))
 +        ]
 +        connection.send(("ok", states))
++    except _CandidateUnstable as error:
++        connection.send(("unstable", {"lanes": error.lanes, "detail": str(error)}))
 +    except CandidateCameraTimeout:
 +        connection.send(("camera_timeout", traceback.format_exc()))
 +    except Exception:
@@ -2716,9 +2744,10 @@ index 0000000..f5cc4f7
 +        worker(connection, *args)
 +
 +
-+def _prepare_candidate(config, layouts, seeds, gpu):
++def _prepare_candidate(config, layouts, seeds, gpu, *, deadline=None):
 +    """Settle the requested episodes in a disposable stage before touching peers."""
-+    deadline = time.monotonic() + shared_timeouts(config)["candidate"]
++    if deadline is None:
++        deadline = time.monotonic() + shared_timeouts(config)["candidate"]
 +    for attempt in range(2):
 +        if time.monotonic() >= deadline:
 +            raise TimeoutError("Timed out preparing RoboDojo reset candidate")
@@ -2731,6 +2760,8 @@ index 0000000..f5cc4f7
 +            raise CandidateCameraTimeout(result)
 +        if status == "error":
 +            raise RuntimeError(result)
++        if status == "unstable":
++            raise _CandidateUnstable(result["lanes"], result["detail"])
 +        raise RuntimeError(f"Unknown reset candidate status: {status!r}")
 +
 +
@@ -2767,7 +2798,7 @@ index 0000000..f5cc4f7
 +                        f"Candidate did not close normally (exit={exitcode}, forced={forced})"
 +                    )
 +            except Exception as error:
-+                detail = f"; original candidate failure:\n{result}" if status in ("error", "camera_timeout") else ""
++                detail = f"; original candidate failure:\n{result}" if status in ("error", "camera_timeout", "unstable") else ""
 +                raise _CandidateCleanupError(
 +                    f"Could not safely clean up RoboDojo reset candidate{detail}"
 +                ) from error
@@ -3027,17 +3058,44 @@ index 0000000..f5cc4f7
 +            seeds = [pending_rngs[lane].randrange(1_000_000_000) for lane in lanes]
 +        else:
 +            layout_ids = seeds
-+        layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
-+        fixtures = _validate_layouts(layouts, self._fixtures)
-+        env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
-+        if env.sim is None:
-+            self._catalog = _prepare_shared_catalog(env, fixtures)
-+
-+        try:
-+            states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
-+        except _CandidateCleanupError:
-+            self._usable = False
-+            raise
++        deadline = time.monotonic() + shared_timeouts(self.task_config)["candidate"] if self.random else None
++        for attempt in range(_RANDOM_STABILITY_ATTEMPTS if self.random else 1):
++            layouts = [env.seed_manager.get_seed_scene_info(index) for index in layout_ids]
++            fixtures = _validate_layouts(layouts, self._fixtures)
++            env.scene_manager.validate_shared_rigid_layouts(lanes, layouts)
++            if env.sim is None:
++                self._catalog = _prepare_shared_catalog(env, fixtures)
++            try:
++                if self.random:
++                    states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu, deadline=deadline)
++                else:
++                    states = _prepare_candidate(self.task_config, layouts, seeds, self._gpu)
++                break
++            except _CandidateCleanupError:
++                self._usable = False
++                raise
++            except _CandidateUnstable as error:
++                if not self.random:
++                    raise
++                failed = error.lanes
++                if not failed or len(set(failed)) != len(failed) or any(
++                    not isinstance(i, int) or i < 0 or i >= len(lanes) for i in failed
++                ):
++                    raise RuntimeError(f"Invalid unstable candidate lane indices: {failed}") from error
++                logger.warning(
++                    "Unstable random candidate attempt %d/%d: candidate_lanes=%s world_lanes=%s layout_ids=%s sim_seeds=%s",
++                    attempt + 1, _RANDOM_STABILITY_ATTEMPTS, list(failed),
++                    [lanes[i] for i in failed], list(layout_ids), list(seeds),
++                )
++                if attempt + 1 == _RANDOM_STABILITY_ATTEMPTS:
++                    raise RandomSceneUnstableExhausted(
++                        f"Random scene remains unstable after {_RANDOM_STABILITY_ATTEMPTS} attempts; "
++                        f"candidate lanes {list(failed)}, world lanes {[lanes[i] for i in failed]}"
++                    ) from None
++                for i in failed:
++                    rng = pending_rngs[lanes[i]]
++                    layout_ids[i] = rng.randrange(inventory_size)
++                    seeds[i] = rng.randrange(1_000_000_000)
 +        self._usable = False
 +        self._apply_reset(lanes, layouts, seeds, states)
 +        for lane, rng in pending_rngs.items():
@@ -5134,11 +5192,14 @@ index 0000000..f775af3
 +            assert table.IsCollisionEnabled(group.GetPath(), other.GetPath()) == (lane == other_lane)
 diff --git a/tests/test_shared_world.py b/tests/test_shared_world.py
 new file mode 100644
-index 0000000..2d730f5
+index 0000000..f7dd8d2
 --- /dev/null
 +++ b/tests/test_shared_world.py
-@@ -0,0 +1,676 @@
+@@ -0,0 +1,780 @@
 +import multiprocessing
++import random
++import sys
++import traceback
 +import threading
 +from types import SimpleNamespace
 +
@@ -5146,6 +5207,107 @@ index 0000000..2d730f5
 +import pytest
 +
 +from robodojo_runtime import bridge, shared_world
++
++
++def _stability_world(monkeypatch, *, random_mode):
++    world = object.__new__(shared_world.SharedWorld)
++    world.env = SimpleNamespace(sim=object(), seed_manager=SimpleNamespace(
++        seed_info=list(range(1000)), get_seed_scene_info=lambda i: i),
++        scene_manager=SimpleNamespace(validate_shared_rigid_layouts=lambda *args: None))
++    world._closed = False
++    world._usable = True
++    world._initialized = [True] * 4
++    world._terminated = [False] * 4
++    world._truncated = [False] * 4
++    world._last_obs = [None] * 4
++    world._layout_rngs = [random.Random(800 + i) for i in range(4)]
++    world._fixtures = world._gpu = None
++    world.random = random_mode
++    world.task_config = {}
++    world._apply_reset = lambda lanes, layouts, seeds, states: None
++    monkeypatch.setattr(shared_world, '_validate_layouts', lambda layouts, fixtures: None)
++    return world
++
++
++def test_random_unstable_resamples_only_failed_lane_and_commits(monkeypatch):
++    world = _stability_world(monkeypatch, random_mode=True)
++    before = [r.getstate() for r in world._layout_rngs]
++    calls = []
++    def prepare(config, layouts, seeds, gpu, *, deadline):
++        calls.append((list(layouts), list(seeds), deadline))
++        if len(calls) == 1:
++            raise shared_world._CandidateUnstable([0], 'UnStableError: lane 0')
++        return []
++    monkeypatch.setattr(shared_world, '_prepare_candidate', prepare)
++    world.reset([3, 1], [7, 5])
++    assert len(calls) == 2 and calls[0][2] == calls[1][2]
++    assert (calls[0][0][0], calls[0][1][0]) != (calls[1][0][0], calls[1][1][0])
++    assert (calls[0][0][1], calls[0][1][1]) == (calls[1][0][1], calls[1][1][1])
++    for lane in (0, 2): assert world._layout_rngs[lane].getstate() == before[lane]
++    assert all(world._layout_rngs[lane].getstate() != before[lane] for lane in (1, 3))
++
++
++def test_random_unstable_exhaustion_is_bounded_and_rolls_back(monkeypatch):
++    world = _stability_world(monkeypatch, random_mode=True)
++    before = [r.getstate() for r in world._layout_rngs]
++    calls = []
++    def prepare(config, layouts, seeds, gpu, *, deadline):
++        calls.append((list(layouts), list(seeds), deadline))
++        raise shared_world._CandidateUnstable([1], 'UnStableError: lane 1')
++    monkeypatch.setattr(shared_world, '_prepare_candidate', prepare)
++    with pytest.raises(shared_world.RandomSceneUnstableExhausted, match='remains unstable') as exc:
++        world.reset([3, 1], [7, 5])
++    assert len(calls) == 8 and len({c[2] for c in calls}) == 1
++    assert len({(c[0][0], c[1][0]) for c in calls}) == 1
++    assert len({(c[0][1], c[1][1]) for c in calls}) == 8
++    assert 'UnStableError' not in str(exc.value)
++    assert world._usable and [r.getstate() for r in world._layout_rngs] == before
++
++
++def test_random_unstable_with_camera_retry_has_one_shared_bound(monkeypatch):
++    world = _stability_world(monkeypatch, random_mode=True)
++    calls = []
++    def once(config, layouts, seeds, gpu, deadline):
++        calls.append((list(layouts), list(seeds), deadline))
++        if len(calls) % 2:
++            return 'camera_timeout', 'camera was not ready'
++        return 'unstable', {'lanes': (0,), 'detail': 'UnStableError: unstable'}
++    monkeypatch.setattr(shared_world, '_prepare_candidate_once', once)
++    before = [r.getstate() for r in world._layout_rngs]
++    with pytest.raises(shared_world.RandomSceneUnstableExhausted) as exc:
++        world.reset([3, 1], [7, 5])
++    assert len(calls) == 16 and len({c[2] for c in calls}) == 1
++    for i in range(0, 16, 2): assert calls[i] == calls[i + 1]
++    assert 'UnStableError' not in ''.join(traceback.format_exception(exc.value))
++    assert [r.getstate() for r in world._layout_rngs] == before
++
++
++def test_fixed_unstable_does_not_resample(monkeypatch):
++    world = _stability_world(monkeypatch, random_mode=False)
++    calls=[]
++    def prepare(config, layouts, seeds, gpu):
++        calls.append((layouts, seeds))
++        raise shared_world._CandidateUnstable([0], 'UnStableError: fixed layout')
++    monkeypatch.setattr(shared_world, '_prepare_candidate', prepare)
++    with pytest.raises(shared_world._CandidateUnstable, match='UnStableError'):
++        world.reset([3, 1], [7, 5])
++    assert calls == [([7, 5], [7, 5])]
++
++
++def test_all_unstable_vendor_exception_uses_recorded_lane_flags(monkeypatch):
++    class VendorUnstable(Exception): pass
++    monkeypatch.setitem(sys.modules, 'utils', SimpleNamespace())
++    monkeypatch.setitem(sys.modules, 'utils.cluttered_generator', SimpleNamespace(UnStableError=VendorUnstable))
++    env = SimpleNamespace(success=[False, False])
++    def fail(*args, **kwargs):
++        raise VendorUnstable('all unstable')
++    monkeypatch.setattr(shared_world, '_reset_layouts', fail)
++    with pytest.raises(shared_world._CandidateUnstable) as exc:
++        shared_world._reset_validated(env, [1, 2], [3, 4])
++    assert exc.value.lanes == (0, 1)
++    env.success = [True, True]
++    with pytest.raises(VendorUnstable):
++        shared_world._reset_validated(env, [1, 2], [3, 4])
 +
 +
 +def test_camera_retry_respects_one_shared_candidate_deadline(monkeypatch):
@@ -5816,10 +5978,10 @@ index 0000000..2d730f5
 +        shared_world.SharedWorld({"headless": False}, 4)
 diff --git a/tests/test_worker_lifecycle.py b/tests/test_worker_lifecycle.py
 new file mode 100644
-index 0000000..dfebb4a
+index 0000000..e932276
 --- /dev/null
 +++ b/tests/test_worker_lifecycle.py
-@@ -0,0 +1,748 @@
+@@ -0,0 +1,782 @@
 +# Copyright 2026 The RPent Authors.
 +#
 +# Licensed under the Apache License, Version 2.0 (the "License");
@@ -6141,7 +6303,7 @@ index 0000000..dfebb4a
 +        self.env = SimpleNamespace(config=config, obs_manager=SimpleNamespace())
 +
 +    def close(self, clear_cache):
-+        if self.env.config.get("test_camera_retry") in ("close_error", "success_close_error", "ordinary_close_error"):
++        if self.env.config.get("test_camera_retry") in ("close_error", "success_close_error", "ordinary_close_error", "unstable_close_error"):
 +            raise ValueError("injected candidate close failure")
 +
 +
@@ -6163,6 +6325,8 @@ index 0000000..dfebb4a
 +            raise RuntimeError("Candidate camera was not ready after 20 attempts")
 +        if mode == "ordinary_close_error":
 +            raise ValueError("original candidate failure")
++        if mode in ("unstable_close_error", "unstable_fixed", "stability_always"):
++            raise shared_world._CandidateUnstable([0], "UnStableError: unstable fixture")
 +        if mode in ("always", "close_error") or (mode == "once" and not previous):
 +            raise CandidateCameraTimeout("test structured timeout")
 +    if hanging:
@@ -6332,9 +6496,38 @@ index 0000000..dfebb4a
 +            assert "original candidate failure" in str(exc.value)
 +        if mode == "close_error":
 +            assert "test structured timeout" in str(exc.value)
++        if mode == "unstable_close_error":
++            assert "_CandidateCleanupError" in str(exc.value) and "UnStableError" in str(exc.value)
++            (directory / "unstable-cleanup-error.txt").write_text(str(exc.value))
 +        assert len(list(directory.glob("camera-attempt-*.pid"))) == 1
 +        with pytest.raises(RuntimeError, match="needs to be recreated"):
 +            env.get_obs()
++    finally:
++        env.close(False)
++
++
++def _fixed_unstable_ipc(directory):
++    env = _create(_config(directory, test_camera_retry="unstable_fixed", timeouts={"reset": 12, "candidate": 10}))
++    try:
++        with pytest.raises(RuntimeError, match="UnStableError") as exc:
++            env.reset(env_idx=[1], env_seeds=[0, 7])
++        assert "_CandidateUnstable" in str(exc.value)
++        assert len(list(directory.glob("camera-attempt-*.pid"))) == 1
++        (directory / "fixed-unstable-error.txt").write_text(str(exc.value))
++    finally:
++        env.close(False)
++
++
++def _random_stability_exhaustion_ipc(directory):
++    env = _create(_config(directory, test_random=True, test_camera_retry="stability_always", timeouts={"reset": 15, "candidate": 12}))
++    try:
++        before = env._shared.call("rng_snapshot")
++        with pytest.raises(RuntimeError, match="RandomSceneUnstableExhausted") as exc:
++            env.reset(env_idx=[1], env_seeds=[0, 7])
++        assert "UnStableError" not in str(exc.value)
++        assert len(list(directory.glob("camera-attempt-*.pid"))) == 8
++        assert env._shared.call("rng_snapshot") == before
++        assert env.get_obs() == [0, 0]
 +    finally:
 +        env.close(False)
 +
@@ -6539,6 +6732,9 @@ index 0000000..dfebb4a
 +        pytest.param(_candidate_with_close_error, ("close_error",), id="camera-timeout-close-error"),
 +        pytest.param(_candidate_with_close_error, ("success_close_error",), id="success-close-error"),
 +        pytest.param(_candidate_with_close_error, ("ordinary_close_error",), id="ordinary-error-and-close-error"),
++        pytest.param(_candidate_with_close_error, ("unstable_close_error",), id="unstable-and-close-error"),
++        pytest.param(_fixed_unstable_ipc, (), id="fixed-unstable-ipc"),
++        pytest.param(_random_stability_exhaustion_ipc, (), id="random-stability-exhaustion-ipc"),
 +        pytest.param(_candidate_timeout, (), id="candidate-timeout"),
 +        pytest.param(_reset_timeout, (), id="reset-timeout"),
 +        pytest.param(_unexpected_live_exit, (), id="live-exits-with-active-candidate"),
