@@ -31,9 +31,35 @@ def run(args):
     with (root / '.matrix.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         for case in cases():
+            if args.cases and case['name'] not in args.cases:
+                continue
             for repetition in range(args.repetitions):
-                directory = root / case['name'] / f'rep-{repetition:02d}'
+                case_root = root / case['name']
+                basename = f'rep-{repetition:02d}'
+                previous = sorted(case_root.glob(basename + '*'))
+                if previous and not args.resume:
+                    raise FileExistsError(f'{case_root / basename}: use --resume to retain previous attempts')
+                complete = False
+                for old in previous:
+                    try:
+                        status = json.loads((old / 'exit.json').read_text())
+                        if status['returncode'] == 0:
+                            read_run(old)
+                            complete = True
+                            break
+                    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
+                        pass
+                if complete:
+                    print(f'SKIP {case["name"]} rep={repetition}: validated result exists', flush=True)
+                    continue
+                directory = case_root / basename
+                if previous:
+                    attempt = 1
+                    while (case_root / f'{basename}-attempt-{attempt:02d}').exists():
+                        attempt += 1
+                    directory = case_root / f'{basename}-attempt-{attempt:02d}'
                 directory.mkdir(parents=True, exist_ok=False)
+                print(f'START {case["name"]} rep={repetition} directory={directory}', flush=True)
                 spec = dict(case, repetition=repetition)
                 (directory / 'case.json').write_text(json.dumps(spec, indent=2)+'\n')
                 env = os.environ.copy()
@@ -76,7 +102,14 @@ def summary(args):
     rows = []
     for case in cases():
         directories = sorted((args.output / case['name']).glob('rep-*'))
-        runs = [read_run(p) for p in directories]
+        runs = []
+        for path in directories:
+            try:
+                if json.loads((path / 'exit.json').read_text())['returncode'] != 0:
+                    continue
+                runs.append(read_run(path))
+            except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+                print(f'Ignoring incomplete {path}: {error}', file=sys.stderr)
         if not runs:
             continue
         rows.append(dict(case=case['name'], repeats=len(runs), envs=case['total_envs'],
@@ -96,6 +129,8 @@ def main():
     r=subs.add_parser('run')
     r.add_argument('--output',type=Path,required=True)
     r.add_argument('--repetitions',type=int,default=1)
+    r.add_argument('--resume',action='store_true',help='skip validated runs and preserve incomplete attempts')
+    r.add_argument('--case',dest='cases',action='append',choices=[c['name'] for c in cases()],help='run only these cases; repeat to select more')
     r.add_argument('adapter',nargs=argparse.REMAINDER)
     s=subs.add_parser('summary')
     s.add_argument('--output',type=Path,required=True)
