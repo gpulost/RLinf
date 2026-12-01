@@ -12,7 +12,7 @@ is the number of lanes per World. Total environments equal `8 * W * L`. The
 48 requested action chunks per stage are held constant, so total workload
 changes across cases. Executed steps, resets and wall time must all be reported.
 
-The `run --output DIR [--repetitions N] ADAPTER [ARGS...]` command runs cases
+The `run --output DIR [--repetitions N] [--case w1-l4 ...] ADAPTER [ARGS...]` command runs cases
 serially. It sets `MATRIX_WORLDS`, `MATRIX_LANES`, `MATRIX_GPUS`,
 `MATRIX_TOTAL_ENVS`, and a unique `MATRIX_OUTPUT`. The adapter must apply those
 settings to an otherwise fixed workload, load one real checkpoint-backed policy
@@ -35,7 +35,11 @@ For each completed case the adapter writes:
   Investigate CPU buffers explicitly.
 
 The controller stops at the first error or missing/invalid measurements and
-never overwrites a run directory. `summary --output DIR` prints median wall
+never overwrites a run directory. After diagnosis and independently verifying
+that the previous controller and all GPU workers have exited, use `run --resume`
+with the same output root to skip validated cases and write a new numbered
+attempt for an incomplete or failed case. The output lock prevents accidental
+resume while the previous controller still holds its lock. `summary --output DIR` prints median wall
 time and actual executed steps/s. Additional analysis should include latency
 distribution, rank imbalance, reset counts, GPU peak memory, cold starts and
 repetitions. Matching resident parameters does not match activations, kernel
