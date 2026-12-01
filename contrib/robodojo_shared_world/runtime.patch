@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 2d2f2e5..4a14088 100644
+index 2d2f2e5..766b9c5 100644
 --- a/README.md
 +++ b/README.md
-@@ -108,13 +108,64 @@ Observations include `full_image`, optional wrist images, flat `state`,
+@@ -108,13 +108,75 @@ Observations include `full_image`, optional wrist images, flat `state`,
  Step returns observations, chunk-total rewards, latched termination/truncation
  arrays of shape `(N,)`, and per-slot info dictionaries. It never auto-resets.
  
@@ -34,6 +34,17 @@ index 2d2f2e5..4a14088 100644
 +Fixed layouts replay saved poses and random mode samples saved templates
 +with fresh simulation seeds. Other tasks and robot configurations should
 +use isolated slots.
++
++With `shared_world=True`, set `shared_world_camera_mode="per_camera"` to
++allocate a separate render product for each lane's head and wrist cameras.
++The default shared-world camera mode is `"tiled"`. Both layouts expose RGB,
++depth, intrinsics and extrinsics in the same global lane order. Independent
++products reduce the observed tile-position RGB shifts. Differences in pixel
++shading and depth at object boundaries can remain relative to isolated slots.
++On Isaac Sim 5.1 with CPU PhysX, per-camera capture publishes reset poses and
++waits for the corresponding scene update without advancing physics. Warm-reset
++RGB can still differ substantially from an isolated warm-reset reference; this
++mode does not guarantee pixel parity.
 +
 +Spawned processes require an application entry point guarded with
 +`if __name__ == "__main__"`. The shared world runs in one live Isaac process.
@@ -76,7 +87,7 @@ index 2d2f2e5..4a14088 100644
  `assets_root()` defaults to the code root, or `ROBODOJO_ASSETS_ROOT` when
  set, and always names the directory **containing** `Assets/`.
 diff --git a/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py b/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
-index 39fbec1..e690eb3 100644
+index 39fbec1..d0ec4ce 100644
 --- a/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
 +++ b/robodojo_runtime/_source/env/camera_manager/capture/camera_view.py
 @@ -14,6 +14,29 @@ import omni.replicator.core as rep
@@ -109,7 +120,125 @@ index 39fbec1..e690eb3 100644
  ANNOTATOR_SPEC = {
      "rgb": {"name": "rgba", "channels": 4, "dtype": wp.uint8},
      "rgba": {"name": "rgba", "channels": 4, "dtype": wp.uint8},
-@@ -308,6 +331,14 @@ class CameraView(XFormPrim):
+@@ -103,6 +126,14 @@ wp.overload(
+     },
+ )
+ 
++wp.overload(
++    reshape_tiled_image,
++    {
++        "tiled_image_buffer": wp.array(dtype=wp.uint32),
++        "batched_image": wp.array(dtype=wp.uint32, ndim=4),
++    },
++)
++
+ 
+ class CameraView(XFormPrim):
+     """Provides high level functions to deal tiled/batched data from cameras
+@@ -192,23 +223,38 @@ class CameraView(XFormPrim):
+             visibilities=visibilities,
+             reset_xform_properties=reset_xform_properties,
+         )
+-        self._output_annotators = output_annotators
+-        self._annotators = dict()
++        self._annotators = {}
+         self.camera_resolution = camera_resolution
+-        self._tiled_render_product = None
+-        self._setup_tiled_sensor()
++        self._render_product = None
++        self._render_product_path = None
++        try:
++            self._setup_tiled_sensor(output_annotators)
++        except BaseException as error:
++            for cleanup in (self.detach_annotators, self.destroy_render_product):
++                try:
++                    cleanup()
++                except Exception as cleanup_error:
++                    error.add_note(f"CameraView setup cleanup failed: {cleanup_error!r}")
++            raise
+ 
+-    def __del__(self):
+-        XFormPrim.__del__(self)
+-        self._clean_up_tiled_sensor()
++    def detach_annotators(self):
++        """Detach every annotator while its render product still exists."""
++        annotators, self._annotators = self._annotators, {}
++        errors = []
++        for annotator in annotators.values():
++            try:
++                annotator.detach([self._render_product_path])
++            except Exception as error:
++                errors.append(error)
++        if errors:
++            raise ExceptionGroup(f"Could not detach annotators from {self._render_product_path}", errors)
+ 
+-    def _clean_up_tiled_sensor(self):
+-        """Clean up the sensor by detaching annotators and destroying render products, and removing related prims."""
+-        if self._tiled_render_product is not None:
+-            # detach annotators from render product
+-            self._tiled_annotator.detach([self._tiled_render_product.path])
+-            # delete tiled render products
+-            self._tiled_render_product.destroy()
++    def destroy_render_product(self):
++        """Release the render product once its annotators are detached."""
++        product, self._render_product = self._render_product, None
++        self._render_product_path = None
++        if product is not None:
++            product.destroy()
+ 
+     def _get_tiled_resolution(self, num_cameras, resolution) -> Tuple[int, int]:
+         """Calculate the resolution for the tiled sensor based on the number of cameras and individual camera resolution.
+@@ -225,10 +271,8 @@ class CameraView(XFormPrim):
+ 
+         return (num_columns * resolution[0], num_rows * resolution[1])
+ 
+-    def _setup_tiled_sensor(self):
++    def _setup_tiled_sensor(self, output_annotators):
+         """Set up the tiled sensor, compute resolutions, attach annotators, and initiate the render process."""
+-        self._clean_up_tiled_sensor()
+-
+         self.tiled_resolution = self._get_tiled_resolution(len(self.prims), self.camera_resolution)
+         self._render_product = rep.create.render_product_tiled(
+             cameras=self.prim_paths,
+@@ -237,27 +281,19 @@ class CameraView(XFormPrim):
+         )
+         # define the annotators based on defined types
+         self._render_product_path = self._render_product.path
+-        for annotator_type in self._output_annotators:
+-            # check for supported annotator
+-            if annotator_type not in ANNOTATOR_SPEC:
++        for annotator_type in output_annotators:
++            spec = ANNOTATOR_SPEC.get(annotator_type)
++            if spec is None:
+                 raise ValueError(
+                     f"Unsupported annotator type: {annotator_type}. Supported types are {list(ANNOTATOR_SPEC.keys())}"
+                 )
+-            # get annotator
+-            if annotator_type == "rgba" or annotator_type == "rgb":
+-                self._annotators["rgba"] = rep.AnnotatorRegistry.get_annotator(
+-                    "rgb", device="cuda", do_array_copy=False
+-                )
+-            elif annotator_type == "depth" or annotator_type == "distance_to_image_plane":
+-                self._annotators["distance_to_image_plane"] = rep.AnnotatorRegistry.get_annotator(
+-                    "distance_to_image_plane", device="cuda", do_array_copy=False
+-                )
+-            else:
+-                self._annotators[annotator_type] = rep.AnnotatorRegistry.get_annotator(
+-                    annotator_type, device="cuda", do_array_copy=False
+-                )
+-        # attach the annotator to the render product
+-        for annotator in self._annotators.values():
++            name = spec["name"]
++            if name in self._annotators:
++                continue
++            annotator = rep.AnnotatorRegistry.get_annotator(
++                "rgb" if name == "rgba" else name, device="cuda", do_array_copy=False
++            )
++            self._annotators[name] = annotator
+             annotator.attach(self._render_product_path)
+ 
+     def get_data(
+@@ -308,6 +344,14 @@ class CameraView(XFormPrim):
          else:
              tiled_data: wp.array = data
              info = {}
@@ -124,6 +253,346 @@ index 39fbec1..e690eb3 100644
          # tiled image
          if tiled:
              shape = (*self.tiled_resolution, spec["channels"])
+diff --git a/robodojo_runtime/_source/env/camera_manager/capture/tiled_capture_manager.py b/robodojo_runtime/_source/env/camera_manager/capture/tiled_capture_manager.py
+index 079f3c7..6a85cee 100644
+--- a/robodojo_runtime/_source/env/camera_manager/capture/tiled_capture_manager.py
++++ b/robodojo_runtime/_source/env/camera_manager/capture/tiled_capture_manager.py
+@@ -1,24 +1,20 @@
+-"""
+-Tiled capture manager: initializes tiled render products and annotators for eval.
+-"""
++"""Manage render products and annotators for camera observations."""
+ 
++from collections.abc import Sequence
+ from copy import deepcopy
+-from typing import List
+ 
+-from isaacsim.sensors.camera import Camera
++import numpy as np
+ from omegaconf import DictConfig, OmegaConf
+-from omni.replicator.core.scripts.annotators import Annotator
+ import torch
++import warp as wp
+ 
+ from env.camera_manager.camera_manager import CameraManager
+-from env.camera_manager.capture.camera_view import CameraView
++from env.camera_manager.capture.camera_view import ANNOTATOR_SPEC, CameraView
+ from env.environment.isaac.isaac_rl_env import IsaacRLEnv
+ 
+ 
+ class TiledCaptureManager:
+-    """
+-    Manages tiled camera capture: initializes cameras, render products, and annotators, and handles video recording.
+-    """
++    """Capture camera batches or use a separate product for each camera prim."""
+ 
+     def __init__(
+         self,
+@@ -26,176 +22,158 @@ class TiledCaptureManager:
+         config: DictConfig,
+         camera_manager: CameraManager,
+         device: torch.device,
++        *,
++        per_camera_render_products: bool = False,
+     ):
+-        self.sim: IsaacRLEnv = None
++        self.sim: IsaacRLEnv | None = None
+         self.config = config
+         self.camera_manager = camera_manager
+         self.num_envs = num_envs
+         self.device = device
+-        self.tiled_render_products: List[str] = []  # all the render products
+-        self.annotator: List[
+-            List[List[Annotator]]
+-        ] = []  # Defines the types and devices of annotator. See yaml for camera for more detail
+-        self.annotator_type: List[List[List[str]]] = []
+-        self.annotator_device: List[List[List[str]]] = []
+-        self.cameras: List[List[Camera]] = camera_manager.cameras
+-        self.camera_names: List[List[str]] = camera_manager.camera_names
+-        self.tiled_cameras: List[CameraView] = []
+-        self.camera_prim_paths: List[List[str]] = []
+-        # Pre-allocated output buffers for each camera and annotator to reduce memory allocation
+-        # Format: {cam_id: {annotator_name: wp.array}}
+-        self._output_buffers: dict = {}
++        self.per_camera_render_products = per_camera_render_products
++        self.cameras = camera_manager.cameras
++        self.camera_names = camera_manager.camera_names
++        self.num_cams = 0
++        self.annotator_type: list[list[str]] = []
++        self.camera_prim_paths: list[list[str]] = []
++        self._camera_views: list[list[CameraView]] = []
++        self._output_buffers: dict[str, dict[str, wp.array]] = {}
++        self._initialized_cameras = None
++
++    @property
++    def tiled_cameras(self):
++        return [view for views in self._camera_views for view in views]
++
++    @property
++    def tiled_render_products(self):
++        return [view._render_product for view in self.tiled_cameras]
+ 
+     def initialize(self, sim: IsaacRLEnv):
+-        """
+-        Initialize the capture manager.
+-        This method should be called before the simulation context is created.
+-        """
+-        if len(self.cameras) == 0:
+-            self.cameras = self.camera_manager.cameras
+-            self.camera_names = self.camera_manager.camera_names
++        self.cameras = self.camera_manager.cameras
++        self.camera_names = self.camera_manager.camera_names
+         self.num_cams = len(self.cameras[0])
+         self.sim = sim
+ 
+     def init_cameras(self):
+-        """
+-        Initialize cameras based on the configuration.
+-        1. Initialize the cameras
+-        2. Get all render_product control
+-        3. Attach Annotator
+-        """
+-        self.camera_prim_paths.clear()
+-        for env_id in range(self.num_envs):
+-            self.camera_prim_paths.append([])
+-            for camera in self.cameras[env_id]:
+-                self.camera_prim_paths[env_id].append(camera.prim_path)
+-
+-        for cam_id in range(self.num_cams):
+-            self.annotator.append([])
+-            self.annotator_type.append([])
+-            self.annotator_device.append([])
+-
+-        config = OmegaConf.to_container(self.config, resolve=True)
+-        if "colorize_depth" in config:
+-            self.colorize_depth = config["colorize_depth"]
+-            config.pop("colorize_depth")
+-        if "default_frequency" in config:
+-            config.pop("default_frequency")
+-
+-        self.config = OmegaConf.create(config)
+-        annotator_config = OmegaConf.to_container(self.config.annotator, resolve=True)
+-        if annotator_config is None:
+-            print("[TiledCaptureManager] No annotator enabled in config. Please check your config file.")
++        cameras = self.camera_manager.cameras
++        if self._initialized_cameras is cameras:
+             return
+-        for cam_id, camera_name in enumerate(self.camera_names[0]):
+-            if camera_name in annotator_config:
+-                capture_config = annotator_config[camera_name]
+-            else:
+-                capture_config = annotator_config.get("common", None)  # check if there is common annotator config
+-
+-            if capture_config.get("enabled", False):
+-                annotators = deepcopy(capture_config)
+-                annotators.pop("enabled")
+-                for annotator_name, annotator_setting in annotators.items():
+-                    type_annotator = annotator_setting["type"]
+-                    self.annotator_type[cam_id].append(type_annotator)
+-            prim_paths_by_cam_id = [row[cam_id] for row in self.camera_prim_paths]
+-
+-            camera_resolution = self.cameras[0][cam_id]._resolution
+-            height, width = camera_resolution[1], camera_resolution[0]
+-            tiled_camera = CameraView(
+-                prim_paths_by_cam_id,
+-                camera_resolution=[width, height],
+-                output_annotators=self.annotator_type[cam_id],
+-            )
+-            self.tiled_cameras.append(tiled_camera)
+-            self.tiled_render_products.append(tiled_camera._render_product)
+-
+-            # Pre-allocate output buffers for this camera's annotators
+-            self._output_buffers[cam_id] = {}
+-
+-            for annotator_name in self.annotator_type[cam_id]:
+-                from env.camera_manager.capture.camera_view import ANNOTATOR_SPEC
+-
+-                spec = ANNOTATOR_SPEC.get(annotator_name)
+-                if spec is None:
++        self._destroy_products()
++        self.cameras = cameras
++        self.camera_names = self.camera_manager.camera_names
++        self.num_cams = len(cameras[0])
++        self.camera_prim_paths = [[camera.prim_path for camera in row] for row in cameras]
++
++        config = self.config.get("annotator")
++        annotator_config = OmegaConf.to_container(config, resolve=True) if config is not None else {}
++        try:
++            for cam_id, camera_name in enumerate(self.camera_names[0]):
++                capture_config = annotator_config.get(camera_name, annotator_config.get("common")) or {}
++                annotators = [
++                    setting["type"] for name, setting in capture_config.items() if name != "enabled"
++                ] if capture_config.get("enabled", False) else []
++                self.annotator_type.append(annotators)
++                views = []
++                self._camera_views.append(views)
++                if not annotator_config:
+                     continue
+ 
+-                channels = spec["channels"]
+-                shape = (self.num_envs, height, width, channels)
+-
+-                # Pre-allocate warp array on CUDA to reuse memory
+-                import warp as wp
+-
+-                self._output_buffers[cam_id][annotator_name] = wp.zeros(shape, dtype=spec["dtype"], device="cuda:0")
+-
+-    def step(self, env_ids: List[int] = None, cam_ids: List[int] = None) -> List[List[List[any]]]:
+-        """
+-        Step the annotator. When env_id and cam_id is given, use the given. Otherwise apply to all cameras.
+-        Args:
+-            env_ids: List[int] - list of environment IDs to process
+-            cam_ids: List[int] - list of camera IDs to process
+-        Returns:
+-            List[List[List[Any]]] : returns the required data from annotators for required env_ids and cam_ids
+-            Format: data[cam_id][annotator_name] = [env_0_data, env_1_data, ...]
+-            where each env_i_data is {data: numpy_array, info: dict}
+-        """
+-
+-        if env_ids is None:
+-            env_ids = list(range(self.num_envs))
+-        if cam_ids is None:
+-            cam_ids = list(range(len(self.cameras[0])))
++                paths = [row[cam_id] for row in self.camera_prim_paths]
++                if self.per_camera_render_products:
++                    # One tile per product keeps each camera at its native resolution.
++                    for env_id, path in enumerate(paths):
++                        self._add_view(
++                            views, [path], cameras[env_id][cam_id]._resolution, annotators,
++                            name=f"camera_{cam_id}_{env_id}",
++                        )
++                else:
++                    self._add_view(views, paths, cameras[0][cam_id]._resolution, annotators)
++        except BaseException as error:
++            try:
++                self._destroy_products()
++            except Exception as cleanup_error:
++                error.add_note(f"Capture setup cleanup failed: {cleanup_error!r}")
++            raise
++        self._initialized_cameras = cameras
++
++    def _add_view(self, views, paths, resolution, annotators, **kwargs):
++        view = CameraView(paths, camera_resolution=list(resolution), output_annotators=annotators, **kwargs)
++        views.append(view)
++
++        width, height = resolution
++        self._output_buffers[view._render_product_path] = {
++            kind: wp.zeros(
++                (len(paths), height, width, ANNOTATOR_SPEC[kind]["channels"]),
++                dtype=ANNOTATOR_SPEC[kind]["dtype"],
++                device="cuda:0",
++            )
++            for kind in annotators
++        }
++
++    def _read_view(self, view, annotator_name):
++        out, info = view.get_data(
++            annotator_name, out=self._output_buffers[view._render_product_path][annotator_name]
++        )
++        if isinstance(out, wp.array) and out.device.is_cuda:
++            # Warp makes a host copy for CUDA arrays.
++            return out.numpy(), deepcopy(info)
++        if torch.is_tensor(out):
++            out = out.detach().cpu().numpy()
++        elif hasattr(out, "numpy"):
++            out = out.numpy()
++        return np.array(out, copy=True), deepcopy(info)
++
++    def step(self, env_ids: Sequence[int] | None = None, cam_ids: Sequence[int] | None = None):
++        """Return annotator data by selected camera, annotator and lane, in the caller's order."""
++        env_ids = range(self.num_envs) if env_ids is None else tuple(env_ids)
++        cam_ids = range(self.num_cams) if cam_ids is None else cam_ids
+ 
+         data = []
+         for cam_id in cam_ids:
+             cam_data = {}
+-            annotator_names = self.annotator_type[cam_id]
+-            for annotator_name in annotator_names:
+-                pre_allocated_out = None
+-                if cam_id in self._output_buffers and annotator_name in self._output_buffers[cam_id]:
+-                    pre_allocated_out = self._output_buffers[cam_id][annotator_name]
+-
+-                out, info = self.tiled_cameras[cam_id].get_data(annotator_name, out=pre_allocated_out)
+-
+-                # Convert out to numpy if it's a warp array (only convert once, reuse buffer)
+-                if hasattr(out, "numpy"):
+-                    out_np = out.numpy()
+-                elif hasattr(out, "cpu"):
+-                    out_np = out.cpu().numpy()
++            views = self._camera_views[cam_id]
++            for annotator_name in self.annotator_type[cam_id]:
++                if self.per_camera_render_products:
++                    env_list = []
++                    for env_id in env_ids:
++                        image, info = self._read_view(views[env_id], annotator_name)
++                        env_list.append({"data": image[0], "info": info})
++                elif env_ids:
++                    images, info = self._read_view(views[0], annotator_name)
++                    env_list = [{"data": images[env_id], "info": info} for env_id in env_ids]
+                 else:
+-                    out_np = out
+-
+-                env_list = []
+-                for env_id in env_ids:
+-                    env_list.append({"data": out_np[env_id], "info": info})
+-
++                    env_list = []
+                 cam_data[annotator_name] = env_list
+             data.append(cam_data)
+         return data
+ 
+-    def reset(
+-        self,
+-    ):
+-        """
+-        Soft Reset do not need to reset the replicator writer and camera.
+-        Only Hard Reset need which means if we reset simulation backend we need to initialize camera again
+-        Since Render product change, we also need to attch a new writer maybe
+-        """
++    def reset(self):
++        """Retain products for soft resets and rebuild when camera handles are replaced."""
+         self.init_cameras()
+ 
+-    def destroy(self):
+-        """
+-        Destroy the capture manager.
+-        This function will be called when we close the environment.
+-        """
+-
+-        self.annotator.clear()
++    def _destroy_products(self):
++        views = self.tiled_cameras
++        self._camera_views.clear()
++        self._output_buffers.clear()
+         self.annotator_type.clear()
+-        self.annotator_device.clear()
+-        self.tiled_cameras.clear()
+-        self.cameras.clear()
+-        self.camera_names.clear()
+-        self.sim = None
+-        for rp in self.tiled_render_products:
+-            rp.destroy()
+         self.camera_prim_paths.clear()
++        self._initialized_cameras = None
++
++        # Detach all annotators before destroying any Replicator graphs.
++        errors = []
++        for method in ("detach_annotators", "destroy_render_product"):
++            for view in views:
++                try:
++                    getattr(view, method)()
++                except Exception as error:
++                    errors.append(error)
++        if errors:
++            raise ExceptionGroup("Could not release all camera products", errors)
++
++    def destroy(self):
++        try:
++            self._destroy_products()
++        finally:
++            self.cameras = []
++            self.camera_names = []
++            self.sim = None
 diff --git a/robodojo_runtime/_source/env/description_manager/desc_manager.py b/robodojo_runtime/_source/env/description_manager/desc_manager.py
 index 8311c14..a800324 100644
 --- a/robodojo_runtime/_source/env/description_manager/desc_manager.py
@@ -164,6 +633,56 @@ index 8311c14..a800324 100644
 -                desc.append("")
 -        return desc
 +        return [self.get_one_description_for(env_idx) for env_idx in range(self.num_envs)]
+diff --git a/robodojo_runtime/_source/env/environment/task_env.py b/robodojo_runtime/_source/env/environment/task_env.py
+index 228ddc8..5474b58 100644
+--- a/robodojo_runtime/_source/env/environment/task_env.py
++++ b/robodojo_runtime/_source/env/environment/task_env.py
+@@ -8,7 +8,7 @@ from env.scene_manager.scene_manager import SceneManager
+ 
+ 
+ class TaskEnv(BaseEnv):
+-    def __init__(self, config, app, **kwargs):
++    def __init__(self, config, app, *, per_camera_render_products=False, **kwargs):
+         self.sim_config = config.sim
+         self.scene_config = config.scene
+         self.num_envs = self.sim_config.scene.num_envs
+@@ -53,11 +53,13 @@ class TaskEnv(BaseEnv):
+         )
+         from env.camera_manager.capture.tiled_capture_manager import TiledCaptureManager
+ 
++        capture_options = {"per_camera_render_products": True} if per_camera_render_products else {}
+         self.capture_manager = TiledCaptureManager(
+             self.num_envs,
+             self.capture_config,
+             self.camera_manager,
+             self.device,
++            **capture_options,
+         )
+ 
+     def _setup_scene(self, sim):
+@@ -93,8 +95,17 @@ class TaskEnv(BaseEnv):
+         self.robot_manager.control_robot(meta_control_list=meta_control_list)
+ 
+     def close(self):
+-        self.capture_manager.destroy()
+-        self.camera_manager.destroy()
+-        self.robot_manager.close()
+-        self.scene_manager.close()
+-        super().close()
++        errors = []
++        for release in (
++            self.capture_manager.destroy,
++            self.camera_manager.destroy,
++            self.robot_manager.close,
++            self.scene_manager.close,
++            super().close,
++        ):
++            try:
++                release()
++            except Exception as error:
++                errors.append(error)
++        if errors:
++            raise ExceptionGroup("Could not close RoboDojo task environment", errors)
 diff --git a/robodojo_runtime/_source/env/observation_manager/obs_manager.py b/robodojo_runtime/_source/env/observation_manager/obs_manager.py
 index 190d3e2..deefd0d 100644
 --- a/robodojo_runtime/_source/env/observation_manager/obs_manager.py
@@ -806,7 +1325,7 @@ index 9acfde1..e351434 100644
          def run_control_seq(self, seq, frame_callback=None):
              """Execute a per-frame control sequence, recording an observation
 diff --git a/robodojo_runtime/bridge.py b/robodojo_runtime/bridge.py
-index a7d2463..b13e79b 100644
+index a7d2463..6e1f101 100644
 --- a/robodojo_runtime/bridge.py
 +++ b/robodojo_runtime/bridge.py
 @@ -14,9 +14,9 @@
@@ -830,18 +1349,28 @@ index a7d2463..b13e79b 100644
  
  logger = logging.getLogger(__name__)
  JOINT_KEYS = (
-@@ -47,31 +48,29 @@ DEFAULT_ACTION_DIMS = (6, 6, 1, 1)
+@@ -46,32 +47,39 @@ JOINT_KEYS = (
+ DEFAULT_ACTION_DIMS = (6, 6, 1, 1)
  
  
- def _random_reset(env) -> None:
+-def _random_reset(env) -> None:
 -    """Fresh random layout: random template + large random env seed.
--
++def _shared_world_camera_mode(task_config: dict) -> str:
++    mode = task_config.get("shared_world_camera_mode", "tiled")
++    if not isinstance(mode, str) or mode not in ("tiled", "per_camera"):
++        raise ValueError("shared_world_camera_mode must be 'tiled' or 'per_camera'")
++    if mode == "per_camera" and task_config.get("shared_world") is not True:
++        raise ValueError("shared_world_camera_mode='per_camera' requires shared_world=True")
++    return mode
+ 
 -    Mirrors the official eval's random-layout rollout (eval_env.py): the std
 -    template only stores placement CONFIG and ClutteredGenerator samples actual
 -    object positions from the ENV SEED, so a random template + fresh seed =
 -    a fresh layout. The naive collect_env ``random_mode`` (saved_layouts=None)
 -    leaves the scene EMPTY — do not use it.
 -    """
++
++def _random_reset(env) -> None:
 +    """Choose a saved template and a fresh simulation seed for each reset."""
      template = env.seed_manager.get_seed_scene_info(
          random.randrange(len(env.seed_manager.seed_info))
@@ -873,7 +1402,7 @@ index a7d2463..b13e79b 100644
              break
      env.obs_manager.reset()
      env.setup_scene()
-@@ -278,10 +277,45 @@ def validate_action(action: dict, action_type: str, action_dims=DEFAULT_ACTION_D
+@@ -278,10 +286,46 @@ def validate_action(action: dict, action_type: str, action_dims=DEFAULT_ACTION_D
      return result
  
  
@@ -916,11 +1445,12 @@ index a7d2463..b13e79b 100644
 +        n_envs: int = 1,
 +        fast_shutdown: bool = False,
 +        gpu: GPUIdentity | None = None,
++        per_camera_render_products: bool = False,
 +    ):
          self._closed = False
          self.env = None
          self.app = None
-@@ -304,6 +338,14 @@ class NativeEnv:
+@@ -304,6 +348,14 @@ class NativeEnv:
          self._terminated = False
          self._truncated = False
          self._last_obs = None
@@ -935,7 +1465,7 @@ index a7d2463..b13e79b 100644
          from isaaclab.app import AppLauncher
  
          parser = argparse.ArgumentParser()
-@@ -311,21 +353,33 @@ class NativeEnv:
+@@ -311,22 +363,42 @@ class NativeEnv:
          args = parser.parse_args([])
          args.headless = task_config.get("headless", True)
          args.enable_cameras = True
@@ -967,13 +1497,22 @@ index a7d2463..b13e79b 100644
 +            if shared and config.sim.get("device", "cpu") != "cpu":
 +                raise ValueError("shared_world requires RoboDojo CPU PhysX")
 +            kwargs = {"shared_world": True} if shared else {}
++            if per_camera_render_products:
++                kwargs["per_camera_render_products"] = True
 +            self.env = create_collect_env(config, self.app, **kwargs)
++            if per_camera_render_products and not getattr(
++                getattr(self.env, "capture_manager", None), "per_camera_render_products", False
++            ):
++                raise ValueError("RoboDojo source does not support per-camera render products")
 +            if self.env.num_envs != n_envs:
 +                raise ValueError(f"Task limits the scene to {self.env.num_envs} of {n_envs} lanes")
          except BaseException:
++            if per_camera_render_products and fast_shutdown:
++                logger.exception("Failed to start the RoboDojo per-camera scene")
              try:
                  self.close(False)
-@@ -364,25 +418,8 @@ class NativeEnv:
+             except Exception:
+@@ -364,25 +436,8 @@ class NativeEnv:
          if self._last_obs is not None and (self._terminated or self._truncated):
              return self._last_obs
          native = self.get_native_obs()
@@ -1001,7 +1540,7 @@ index a7d2463..b13e79b 100644
  
      def apply_action(
          self, action: dict, action_type: str = "joint", *, eval_fair: bool = False
-@@ -449,15 +486,31 @@ class NativeEnv:
+@@ -449,15 +504,32 @@ class NativeEnv:
          if threading.current_thread() is not threading.main_thread():
              raise RuntimeError("Isaac teardown must run on the main thread")
          self._closed = True
@@ -1009,6 +1548,9 @@ index a7d2463..b13e79b 100644
          try:
              try:
                  self._close_capture_manager()
++            except Exception:
++                logger.exception("Failed to release RoboDojo camera products")
++                raise
              finally:
                  if self.app is not None:
 -                    self._stop_replicator()
@@ -1021,9 +1563,7 @@ index a7d2463..b13e79b 100644
 -                self.app.close()
 +                try:
 +                    if shared:
-+                        # IsaacLab's STOP subscription renders until the
-+                        # timeline plays again. Close the scene first to
-+                        # unsubscribe before SimulationApp closes its stage.
++                        # Unsubscribe before the app closes its stage.
 +                        scene = getattr(self.env, "sim", None)
 +                        if scene is not None:
 +                            scene.close()
@@ -1035,7 +1575,22 @@ index a7d2463..b13e79b 100644
              if clear_cache:
                  import gc
  
-@@ -478,7 +531,7 @@ class NativeEnv:
+@@ -469,16 +541,16 @@ class NativeEnv:
+             manager = getattr(getattr(self.env, "obs_manager", None), "capture_manager", None)
+         destroy = getattr(manager, "destroy", None)
+         if callable(destroy):
+-            # RoboDojo's CameraView destructor still refers to the old tiled
+-            # sensor fields; detach its current annotators before destroy().
+-            for camera in manager.tiled_cameras:
+-                for annotator in camera._annotators.values():
+-                    annotator.detach([camera._render_product_path])
+-                camera._annotators.clear()
++            if not hasattr(manager, "per_camera_render_products"):
++                # Older external source trees leave detaching to the bridge.
++                for camera in manager.tiled_cameras:
++                    for annotator in camera._annotators.values():
++                        annotator.detach([camera._render_product_path])
++                    camera._annotators.clear()
              destroy()
  
      @staticmethod
@@ -1044,7 +1599,7 @@ index a7d2463..b13e79b 100644
          import omni.replicator.core as rep
          from omni.syntheticdata import SyntheticData
  
-@@ -487,17 +540,30 @@ class NativeEnv:
+@@ -487,17 +559,30 @@ class NativeEnv:
          SyntheticData.Get().reset(usd=False)
          rep.orchestrator.set_capture_on_play(False)
          rep.orchestrator.stop()
@@ -1079,7 +1634,7 @@ index a7d2463..b13e79b 100644
              try:
                  result = getattr(native, method)(*args)
                  connection.send((True, result))
-@@ -511,12 +577,18 @@ def _worker(connection, task_config: dict) -> None:
+@@ -511,12 +596,18 @@ def _worker(connection, task_config: dict) -> None:
          connection.send((False, traceback.format_exc()))
      finally:
          if native is not None:
@@ -1100,7 +1655,7 @@ index a7d2463..b13e79b 100644
          context = multiprocessing.get_context("spawn")
          self.connection, child = context.Pipe()
          self.process = context.Process(target=_worker, args=(child, task_config))
-@@ -536,10 +608,15 @@ class _RemoteEnv:
+@@ -536,10 +627,15 @@ class _RemoteEnv:
          return result
  
      def call(self, method: str, *args):
@@ -1116,7 +1671,7 @@ index a7d2463..b13e79b 100644
          try:
              self.call("close", clear_cache)
          finally:
-@@ -548,15 +625,18 @@ class _RemoteEnv:
+@@ -548,15 +644,19 @@ class _RemoteEnv:
  
  
  class VectorEnv:
@@ -1126,7 +1681,8 @@ index a7d2463..b13e79b 100644
      task_config accepts task_name, env_cfg_type, source_root, save_dir,
 -    cuda_device, headless, random, max_episode_steps, and action_dims.
 +    cuda_device, headless, random, max_episode_steps, action_dims, shared_world
-+    and shared_world_timeouts.
++    and shared_world_timeouts. shared_world_camera_mode defaults to tiled;
++    per_camera creates one render product per lane and camera.
      Vector actions and state use left arm, right arm, left gripper, right
      gripper ordering; action_dims defaults to (6, 6, 1, 1) for ARX-X5.
      Dictionary chunks have those four joint keys, each shaped (N, H, width).
@@ -1137,7 +1693,7 @@ index a7d2463..b13e79b 100644
      def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
          if n_envs <= 0 or len(env_seeds) != n_envs:
              raise ValueError("n_envs must be positive with one seed per slot")
-@@ -565,6 +645,13 @@ class VectorEnv:
+@@ -565,6 +665,14 @@ class VectorEnv:
          self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
          self._closed = False
          self.envs = []
@@ -1145,13 +1701,14 @@ index a7d2463..b13e79b 100644
 +        shared_world = task_config.get("shared_world", False)
 +        if not isinstance(shared_world, bool):
 +            raise ValueError("shared_world must be a boolean")
++        _shared_world_camera_mode(task_config)
 +        if shared_world:
 +            self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)
 +            return
          try:
              for index in range(n_envs):
                  config = dict(task_config)
-@@ -595,12 +682,19 @@ class VectorEnv:
+@@ -595,12 +703,19 @@ class VectorEnv:
          )
          if len(set(indices)) != len(indices) or any(i < 0 or i >= self.n_envs for i in indices):
              raise IndexError("invalid or duplicate environment index")
@@ -1171,7 +1728,7 @@ index a7d2463..b13e79b 100644
          return [self._call(i, "get_obs") for i in range(self.n_envs)]
  
      def step(self, actions) -> tuple:
-@@ -621,7 +715,11 @@ class VectorEnv:
+@@ -621,7 +736,11 @@ class VectorEnv:
              raise ValueError("actions must have shape (N, positive H, sum(action_dims))")
          if not np.isfinite(actions).all():
              raise ValueError("actions must be finite")
@@ -1184,7 +1741,7 @@ index a7d2463..b13e79b 100644
          obs, rewards, terminated, truncated, infos = zip(*results)
          return (
              list(obs),
-@@ -633,10 +731,15 @@ class VectorEnv:
+@@ -633,10 +752,15 @@ class VectorEnv:
  
      def check_seeds(self, seeds: list[int]) -> list[bool]:
          """Validate seeds against the native layout inventory."""
@@ -1456,10 +2013,10 @@ index 0000000..badf06e
 +    print(json.dumps(vars(_cuda_device())))
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..49a513d
+index 0000000..5bb5f24
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
-@@ -0,0 +1,448 @@
+@@ -0,0 +1,554 @@
 +"""One Isaac scene with independent RoboDojo episode boundaries."""
 +
 +from copy import deepcopy
@@ -1477,6 +2034,7 @@ index 0000000..49a513d
 +    NativeEnv,
 +    _control_info_from_action,
 +    _reset_layouts,
++    _shared_world_camera_mode,
 +    _training_observation,
 +)
 +from robodojo_runtime.worker_lifecycle import (
@@ -1689,6 +2247,102 @@ index 0000000..49a513d
 +                )
 +
 +
++def _publish_reset_transforms(env):
++    """Make restored body poses visible to mounted cameras without a physics tick."""
++    sim = env.sim.sim
++    if env.use_fabric:
++        sim.forward()
++    else:
++        # IsaacLab forward() only publishes Fabric. CPU PhysX cameras and
++        # the renderer read the articulated poses from USD.
++        sim.physics_sim_view.update_articulations_kinematic()
++        env.physics_interface.update_transformations(False, True)
++
++
++def _publish_selected_rigid_to_usd(env, lanes):
++    """Publish selected PhysX poses without changing their velocities or ticking physics."""
++    from isaacsim.core.prims import XFormPrim
++
++    for lane in lanes:
++        for body in _active_rigid_bodies(env.scene_manager, lane).values():
++            view = body._rigid_prim_view
++            position, orientation = view.get_world_poses()
++            linear = body.get_linear_velocity().clone()
++            angular = body.get_angular_velocity().clone()
++            XFormPrim.set_world_poses(view, positions=position, orientations=orientation, usd=True)
++            # USD pose authoring can clear PhysX velocities, even with no tick.
++            body.set_linear_velocity(linear)
++            body.set_angular_velocity(angular)
++
++
++class _CameraFrameBarrier:
++    """Track the first post-change scene update and each selected product's frame."""
++
++    def __init__(self, paths):
++        self.paths = set(paths)
++        self.target = None
++        self.seen = {}
++
++    def pre_update(self, frame):
++        if self.target is None:
++            self.target = int(frame)
++
++    def rendered(self, path, frame):
++        if path in self.paths:
++            self.seen[path] = int(frame)
++
++    def ready(self):
++        return self.target is not None and all(
++            self.seen.get(path, -1) >= self.target for path in self.paths
++        )
++
++
++def _render_camera_products(env, lanes):
++    """Wait until each selected product renders the first scene update after this call."""
++    import time
++    import carb.eventdispatcher
++    import omni.kit.app
++    import omni.usd
++    from omni.syntheticdata import _syntheticdata
++
++    manager = env.capture_manager
++    paths = {manager._camera_views[cam][lane]._render_product_path
++             for cam in range(manager.num_cams) for lane in lanes}
++    barrier = _CameraFrameBarrier(paths)
++
++    def pre_update(event):
++        barrier.pre_update(event["SWHFrameNumber"] or event["frameNumber"])
++
++    interface = _syntheticdata.acquire_syntheticdata_interface()
++
++    def rendered(event):
++        payload = event.payload
++        path = str(interface.parse_rendered_simulation_event(
++            payload["product_path_handle"], payload["results"]
++        )[0])
++        barrier.rendered(path, payload["swh_frame_number"])
++
++    pre_subscription = carb.eventdispatcher.get_eventdispatcher().observe_event(
++        event_name=omni.kit.app.GLOBAL_EVENT_PRE_UPDATE,
++        on_event=pre_update, observer_name="robodojo-camera-swh-barrier",
++    )
++    render_subscription = omni.usd.get_context().get_rendering_event_stream().create_subscription_to_pop_by_type(
++        int(omni.usd.StageRenderingEventType.NEW_FRAME), rendered, name="robodojo-camera-swh-barrier",
++    )
++    try:
++        started = time.monotonic()
++        for _ in range(30):
++            env.render()
++            if barrier.ready():
++                return
++            if time.monotonic() - started > 30:
++                break
++        raise TimeoutError("Timed out waiting for selected RoboDojo camera products")
++    finally:
++        pre_subscription = None
++        render_subscription = None
++
++
 +def _validate_layouts(layouts, existing_fixtures):
 +    for layout in layouts:
 +        if set(layout) != {"Rigid", *_FIXTURE_KEYS} or not layout["Table"].get("static", True):
@@ -1719,7 +2373,13 @@ index 0000000..49a513d
 +            or config.get("env_cfg_type", "arx_x5") != "arx_x5"
 +        ):
 +            raise ValueError("shared_world supports put_bottles_into_dustbin with arx_x5")
-+        super().__init__(config, n_envs=n_envs, fast_shutdown=fast_shutdown)
++        super().__init__(
++            config,
++            n_envs=n_envs,
++            fast_shutdown=fast_shutdown,
++            per_camera_render_products=_shared_world_camera_mode(config) == "per_camera",
++        )
++        self._per_camera = _shared_world_camera_mode(config) == "per_camera"
 +        self._terminated = [False] * n_envs
 +        self._truncated = [False] * n_envs
 +        self._last_obs = [None] * n_envs
@@ -1811,9 +2471,9 @@ index 0000000..49a513d
 +            env.success[lane] = True
 +            env.end_flag[lane] = False
 +            env.take_action_cnt[lane] = 0
-+        # Refresh articulated link poses and Fabric transforms for observations
-+        # and reward baselines without taking a physics step.
-+        env.sim.sim.forward()
++        _publish_reset_transforms(env)
++        if self._per_camera and not env.use_fabric:
++            _publish_selected_rigid_to_usd(env, lanes)
 +        for lane, (state, _) in zip(lanes, states, strict=True):
 +            _verify_state(env, lane, state)
 +        env.robot_manager.control_manager.reset_selected(lanes)
@@ -1835,7 +2495,10 @@ index 0000000..49a513d
 +        env = self.env
 +        deadline = time.monotonic() + _CAMERA_READY_TIMEOUT
 +        for attempt in range(_CAMERA_READY_ATTEMPTS):
-+            env.render()
++            if getattr(self, "_per_camera", False):
++                _render_camera_products(env, lanes)
++            else:
++                env.render()
 +            try:
 +                raw = env.obs_manager.get_obs(env_idx_list=lanes)
 +                break
@@ -2340,6 +3003,298 @@ index 0000000..6992202
 +            self._finalizer.cancel()
 +            self._rpc.close()
 +            self._done.set()
+diff --git a/tests/test_bridge.py b/tests/test_bridge.py
+index 7cf9a3e..504fe43 100644
+--- a/tests/test_bridge.py
++++ b/tests/test_bridge.py
+@@ -193,10 +193,17 @@ def test_truncation_and_eval_fair_never_read_reward(native):
+ 
+ def test_close_order_even_if_capture_fails(native, monkeypatch):
+     events = []
++    native.env.sim = SimpleNamespace(close=lambda: events.append("scene"))
+     native.app = SimpleNamespace(close=lambda: events.append("app"))
+-    monkeypatch.setattr(native, "_close_capture_manager", lambda: events.append("capture"))
++
++    def fail_capture():
++        events.append("capture")
++        raise RuntimeError("failed to release a camera")
++
++    monkeypatch.setattr(native, "_close_capture_manager", fail_capture)
+     monkeypatch.setattr(native, "_stop_replicator", lambda: events.append("replicator"))
+-    native.close(False)
++    with pytest.raises(RuntimeError, match="failed to release a camera"):
++        native.close(False)
+     native.close()
+     assert events == ["capture", "replicator", "app"]
+ 
+diff --git a/tests/test_camera_capture.py b/tests/test_camera_capture.py
+new file mode 100644
+index 0000000..4891cd9
+--- /dev/null
++++ b/tests/test_camera_capture.py
+@@ -0,0 +1,262 @@
++import importlib.util
++from pathlib import Path
++import sys
++from types import ModuleType, SimpleNamespace
++
++import numpy as np
++from omegaconf import OmegaConf
++import pytest
++
++
++CAPTURE_SOURCE = (
++    Path(__file__).parents[1] / "robodojo_runtime" / "_source" / "env" / "camera_manager" / "capture"
++)
++
++
++@pytest.fixture
++def camera_runtime(monkeypatch):
++    """Run the real capture manager and CameraView with CPU arrays and fake Replicator products."""
++    state = SimpleNamespace(
++        products={}, events=[], writes=[], epoch=0, info={}, fail_attach=None, fail_detach=None
++    )
++    cpu_device = SimpleNamespace(is_cuda=False)
++
++    def module(name, **attributes):
++        result = ModuleType(name)
++        result.__dict__.update(attributes)
++        monkeypatch.setitem(sys.modules, name, result)
++        return result
++
++    def load(file):
++        spec = importlib.util.spec_from_file_location(f"test_runtime_{file}", CAPTURE_SOURCE / f"{file}.py")
++        result = importlib.util.module_from_spec(spec)
++        spec.loader.exec_module(result)
++        return result
++
++    class Array:
++        def __init__(self, values=None, **kwargs):
++            self.values = values
++            self.device = cpu_device
++
++        @property
++        def shape(self):
++            return self.values.shape
++
++        @property
++        def size(self):
++            return self.values.size
++
++        @property
++        def dtype(self):
++            return self.values.dtype.type
++
++        def flatten(self):
++            return Array(self.values.flatten())
++
++        def numpy(self):
++            return self.values
++
++    def launch(*, kernel, dim, inputs, device):
++        source, target, height, width, channels, _, tiles_x, _ = inputs
++        state.writes.append(target)
++        atlas = source.values.reshape(-1, tiles_x * width, channels)
++        for lane in range(dim[0]):
++            y, x = divmod(lane, tiles_x)
++            target.values[lane] = atlas[y * height:(y + 1) * height, x * width:(x + 1) * width]
++
++    module(
++        "warp", array=Array, uint8=np.uint8, float32=np.float32, uint32=np.uint32,
++        kernel=lambda function: function, overload=lambda *args: None, launch=launch,
++        zeros=lambda shape, dtype, **kwargs: Array(np.zeros(shape, dtype=dtype)),
++    )
++
++    class Product:
++        def __init__(self, cameras, tile_resolution, name):
++            self.cameras = cameras
++            self.resolution = tile_resolution
++            self.path = f"/products/{name}_{len(state.products)}"
++            state.products[self.path] = self
++            state.events.append(("create", self.path))
++
++        def destroy(self):
++            state.events.append(("destroy", self.path))
++
++    class Annotator:
++        def __init__(self, kind, **kwargs):
++            self.kind = kind
++
++        def attach(self, path):
++            self.product = state.products[path]
++            state.events.append(("attach", path, self.kind))
++            if state.fail_attach == (len(state.products), self.kind):
++                raise RuntimeError("annotator setup failed")
++
++        def detach(self, paths):
++            assert paths == [self.product.path]
++            state.events.append(("detach", self.product.path, self.kind))
++            if state.fail_detach == (self.product.path, self.kind):
++                raise RuntimeError("annotator graph was removed")
++
++        def get_data(self, *, device):
++            width, height = self.product.resolution
++            lanes = len(self.product.cameras)
++            rows = round(lanes**0.5)
++            cols = (lanes + rows - 1) // rows
++            channels, dtype = {
++                "rgb": (4, np.uint8),
++                "distance_to_image_plane": (1, np.float32),
++                "semantic_segmentation": (1, np.uint32),
++            }[self.kind]
++            atlas = np.zeros((rows * height, cols * width, channels), dtype=dtype)
++            for index, prim in enumerate(self.product.cameras):
++                lane, camera = map(int, prim.split("/")[-2:])
++                y, x = divmod(index, cols)
++                atlas[y * height:(y + 1) * height, x * width:(x + 1) * width] = (
++                    10 * lane + camera + state.epoch
++                )
++            state.info.update(product=self.product.path, epoch=state.epoch)
++            return {"data": Array(atlas), "info": state.info}
++
++    core = module(
++        "omni.replicator.core", create=SimpleNamespace(render_product_tiled=Product),
++        AnnotatorRegistry=SimpleNamespace(get_annotator=Annotator),
++    )
++    omni = module("omni")
++    omni.replicator = module("omni.replicator", core=core)
++
++    class XFormPrim:
++        def __init__(self, *, prim_paths_expr, name, **kwargs):
++            self.prims = self.prim_paths = prim_paths_expr
++            self.name = name
++
++    module("isaacsim.core.prims", XFormPrim=XFormPrim)
++    module("env.environment.isaac.isaac_rl_env", IsaacRLEnv=object)
++    module("env.camera_manager.camera_manager", CameraManager=object)
++    monkeypatch.setitem(
++        sys.modules, "env.camera_manager.capture.camera_view", load("camera_view")
++    )
++    return load("tiled_capture_manager").TiledCaptureManager, state
++
++
++def cameras():
++    return [
++        [SimpleNamespace(prim_path=f"/cameras/{lane}/{camera}", _resolution=(4, 2)) for camera in range(2)]
++        for lane in range(3)
++    ]
++
++
++def make_manager(camera_runtime, per_camera):
++    manager_class, state = camera_runtime
++    camera_manager = SimpleNamespace(cameras=cameras(), camera_names=[["head", "wrist"]] * 3)
++    config = OmegaConf.create({
++        "annotator": {
++            "common": {"enabled": True, "color": {"type": "rgb"}, "depth": {"type": "depth"}},
++            "wrist": {
++                "enabled": True,
++                "depth": {"type": "distance_to_image_plane"},
++                "color": {"type": "rgba"},
++                "labels": {"type": "semantic_segmentation"},
++            },
++        },
++    })
++    manager = manager_class(3, config, camera_manager, "cpu", per_camera_render_products=per_camera)
++    manager.initialize(object())
++    return manager, state
++
++
++@pytest.mark.parametrize("per_camera", [False, True])
++def test_capture_products_order_shapes_and_frame_ownership(camera_runtime, per_camera):
++    manager, state = make_manager(camera_runtime, per_camera)
++    manager.reset()
++    products = manager.tiled_render_products
++    assert [product.cameras for product in products] == (
++        [[f"/cameras/{lane}/{camera}"] for camera in range(2) for lane in range(3)]
++        if per_camera else [[f"/cameras/{lane}/{camera}" for lane in range(3)] for camera in range(2)]
++    )
++    assert all(product.resolution == [4, 2] for product in products)
++
++    wrist, head = manager.step(env_ids=[2, 0], cam_ids=[1, 0])
++    assert list(wrist) == ["distance_to_image_plane", "rgba", "semantic_segmentation"]
++    assert list(head) == ["rgb", "depth"]
++    for camera, observed in ((1, wrist), (0, head)):
++        for kind, entries in observed.items():
++            for lane, entry in zip([2, 0], entries, strict=True):
++                shape = (2, 4, 4 if kind in ("rgb", "rgba") else 1)
++                dtype = {"rgb": np.uint8, "rgba": np.uint8, "semantic_segmentation": np.uint32}.get(
++                    kind, np.float32
++                )
++                np.testing.assert_array_equal(entry["data"], np.full(shape, 10 * lane + camera, dtype=dtype))
++                assert entry["data"].dtype == dtype
++                assert entry["info"]["product"] == products[3 * camera + lane if per_camera else camera].path
++    assert len(state.writes) == (10 if per_camera else 5)
++    first_writes = list(state.writes)
++    state.writes.clear()
++    state.epoch = 4
++    current = manager.step(env_ids=[2, 0], cam_ids=[1, 0])
++    assert state.writes == first_writes
++    assert current[0]["rgba"][0]["data"][0, 0, 0] == 25
++    assert wrist["rgba"][0]["data"][0, 0, 0] == 21
++    assert wrist["rgba"][0]["info"]["epoch"] == 0
++    assert manager.step(env_ids=[], cam_ids=[0]) == [{"rgb": [], "depth": []}]
++
++
++@pytest.mark.parametrize("per_camera", [False, True])
++def test_capture_reuses_soft_reset_products_and_releases_replaced_cameras(camera_runtime, per_camera):
++    manager, state = make_manager(camera_runtime, per_camera)
++    manager.reset()
++    original_products = manager.tiled_render_products
++    state.events.clear()
++    manager.reset()
++    assert state.events == []
++    assert manager.tiled_render_products == original_products
++
++    manager.camera_manager.cameras = cameras()
++    manager.reset()
++    events = [event for event in state.events if event[0] in {"detach", "destroy"}]
++    assert all(event[0] == "detach" for event in events[:-len(original_products)])
++    assert events[-len(original_products):] == [("destroy", product.path) for product in original_products]
++    assert set(manager.tiled_render_products).isdisjoint(original_products)
++
++    state.events.clear()
++    manager.destroy()
++    assert not manager.tiled_render_products
++    assert not manager._output_buffers
++    assert manager.camera_manager.cameras
++    assert sum(event[0] == "destroy" for event in state.events) == len(original_products)
++    state.events.clear()
++    manager.destroy()
++    assert state.events == []
++
++
++def test_capture_rolls_back_a_partial_annotator_setup_and_allows_retry(camera_runtime):
++    manager, state = make_manager(camera_runtime, True)
++    state.fail_attach = (2, "distance_to_image_plane")
++    with pytest.raises(RuntimeError, match="annotator setup failed"):
++        manager.reset()
++    assert not manager.tiled_render_products
++    assert not manager._output_buffers
++    assert not manager.annotator_type
++    assert sum(event[0] == "detach" for event in state.events) == 4
++    assert sum(event[0] == "destroy" for event in state.events) == 2
++
++    state.fail_attach = None
++    manager.reset()
++    assert len(manager.tiled_render_products) == 6
++    assert [list(observation) for observation in manager.step()] == [
++        ["rgb", "depth"], ["distance_to_image_plane", "rgba", "semantic_segmentation"]
++    ]
++
++
++def test_capture_attempts_every_product_release_if_an_annotator_cannot_detach(camera_runtime):
++    manager, state = make_manager(camera_runtime, True)
++    manager.reset()
++    products = manager.tiled_render_products
++    state.fail_detach = (products[0].path, "rgb")
++    state.events.clear()
++
++    with pytest.raises(ExceptionGroup, match="Could not release all camera products"):
++        manager.destroy()
++    assert len([event for event in state.events if event[0] == "detach"]) == 15
++    assert state.events[-6:] == [("destroy", product.path) for product in products]
++    assert not manager.tiled_render_products
++    assert not manager._output_buffers
 diff --git a/tests/test_camera_ready.py b/tests/test_camera_ready.py
 new file mode 100644
 index 0000000..6bf918e
@@ -2424,10 +3379,25 @@ index 0000000..6bf918e
 +    if not tiled:
 +        assert launches[0]["dim"] == (1, 3, 4)
 diff --git a/tests/test_cleanup.py b/tests/test_cleanup.py
-index 8b3cb7f..db91d15 100644
+index 8b3cb7f..f9e7ee4 100644
 --- a/tests/test_cleanup.py
 +++ b/tests/test_cleanup.py
-@@ -38,6 +38,7 @@ def test_env_close_releases_recording_capture_and_replicator_in_order(monkeypatc
+@@ -12,10 +12,13 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import importlib.util
+ import sys
+ from types import SimpleNamespace
+ 
+-from robodojo_runtime import bridge
++import pytest
++
++from robodojo_runtime import VENDORED_SOURCE_ROOT, bridge
+ 
+ 
+ def test_env_close_releases_recording_capture_and_replicator_in_order(monkeypatch):
+@@ -38,6 +41,7 @@ def test_env_close_releases_recording_capture_and_replicator_in_order(monkeypatc
      facade = object.__new__(bridge.NativeEnv)
      facade.env = env
      facade.app = SimpleNamespace(close=lambda: events.append("app"))
@@ -2435,6 +3405,62 @@ index 8b3cb7f..db91d15 100644
      facade._closed = False
      monkeypatch.setattr(
          bridge.NativeEnv,
+@@ -55,6 +59,55 @@ def test_env_close_releases_recording_capture_and_replicator_in_order(monkeypatc
+     ]
+ 
+ 
++def test_capture_manager_owns_its_product_cleanup():
++    events = []
++    manager = SimpleNamespace(
++        per_camera_render_products=True,
++        destroy=lambda: events.append("capture"),
++    )
++    facade = object.__new__(bridge.NativeEnv)
++    facade.env = SimpleNamespace(capture_manager=manager)
++    facade._close_capture_manager()
++    assert events == ["capture"]
++
++
++def test_task_close_releases_other_owners_after_capture_error(monkeypatch):
++    events = []
++
++    class BaseEnv:
++        def close(self):
++            events.append("base")
++
++    modules = {
++        "env.environment.base_env": BaseEnv,
++        "env.camera_manager.camera_manager": type("CameraManager", (), {}),
++        "env.robot_manager.control_manager": type("ControlSeq", (), {}),
++        "env.robot_manager.robot_manager": type("RobotManager", (), {}),
++        "env.scene_manager.scene_manager": type("SceneManager", (), {}),
++    }
++    for name, cls in modules.items():
++        monkeypatch.setitem(sys.modules, name, SimpleNamespace(**{cls.__name__: cls}))
++    spec = importlib.util.spec_from_file_location(
++        "task_env_cleanup", VENDORED_SOURCE_ROOT / "env/environment/task_env.py"
++    )
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    env = object.__new__(module.TaskEnv)
++
++    def capture_destroy():
++        events.append("capture")
++        raise RuntimeError("invalid graph")
++
++    env.capture_manager = SimpleNamespace(destroy=capture_destroy)
++    env.camera_manager = SimpleNamespace(destroy=lambda: events.append("camera"))
++    env.robot_manager = SimpleNamespace(close=lambda: events.append("robot"))
++    env.scene_manager = SimpleNamespace(close=lambda: events.append("scene"))
++    with pytest.raises(ExceptionGroup) as error:
++        env.close()
++    assert str(error.value.exceptions[0]) == "invalid graph"
++    assert events == ["capture", "camera", "robot", "scene", "base"]
++
++
+ def test_shutdown_clears_stale_syntheticdata_handles_before_replicator_ticks(
+     monkeypatch,
+ ):
 diff --git a/tests/test_control_manager.py b/tests/test_control_manager.py
 new file mode 100644
 index 0000000..ee8948c
@@ -2993,10 +4019,10 @@ index 0000000..d8cf5d3
 +    assert scene.layout_manager.get_layout_records(3, "Rigid") == records
 diff --git a/tests/test_shared_world.py b/tests/test_shared_world.py
 new file mode 100644
-index 0000000..a49fc0c
+index 0000000..81a2291
 --- /dev/null
 +++ b/tests/test_shared_world.py
-@@ -0,0 +1,469 @@
+@@ -0,0 +1,647 @@
 +import multiprocessing
 +import threading
 +from types import SimpleNamespace
@@ -3052,13 +4078,53 @@ index 0000000..a49fc0c
 +    assert events == [("construct", True, 4), ("reset", [3, 1], [8, 6]), ("step", (4, 2, 14)), ("close", False)]
 +
 +
-+def test_shared_worker_replies_before_kit_shutdown(monkeypatch):
++@pytest.mark.parametrize("mode", [None, False, [], "atlas"])
++def test_vector_rejects_unknown_shared_world_camera_mode(mode):
++    with pytest.raises(ValueError, match="shared_world_camera_mode"):
++        bridge.VectorEnv({"shared_world": True, "shared_world_camera_mode": mode}, 1, [0])
++
++
++def test_per_camera_mode_requires_shared_world():
++    with pytest.raises(ValueError, match="requires shared_world=True"):
++        bridge.VectorEnv({"shared_world_camera_mode": "per_camera"}, 1, [0])
++
++
++def test_per_camera_products_belong_to_the_live_world_only(monkeypatch):
++    config = {
++        "task_name": "put_bottles_into_dustbin",
++        "shared_world": True,
++        "shared_world_camera_mode": "per_camera",
++    }
++    calls = []
++
++    def native_init(self, config, *, n_envs, fast_shutdown, per_camera_render_products=False, gpu=None):
++        calls.append((n_envs, fast_shutdown, per_camera_render_products))
++        self.env = SimpleNamespace(obs_manager=SimpleNamespace(instruction=["reset"] * n_envs))
++
++    monkeypatch.setattr(bridge.NativeEnv, "__init__", native_init)
++    monkeypatch.setattr(bridge.NativeEnv, "close", lambda *args: calls.append("close"))
++    monkeypatch.setattr(shared_world, "_reset_validated", lambda *args: None)
++    monkeypatch.setattr(shared_world, "_export_state", lambda env, lane: lane)
++    connection = SimpleNamespace(send=calls.append, close=lambda: calls.append("disconnect"))
++    shared_world.SharedWorld(config, 4, fast_shutdown=True)
++    shared_world._candidate_worker(connection, config, ["layout3", "layout1"], [18, 10], None)
++    assert calls == [
++        (4, True, True),
++        (2, True, False),
++        (True, [(0, "reset"), (1, "reset")]),
++        "disconnect",
++        "close",
++    ]
++
++
++@pytest.mark.parametrize("n_envs", [4])
++def test_worker_replies_before_kit_shutdown(monkeypatch, n_envs):
 +    closing = threading.Event()
 +    release = threading.Event()
 +
 +    class Scene:
-+        def __init__(self, config, count, *, fast_shutdown):
-+            assert count == 4 and fast_shutdown
++        def __init__(self, config, count=None, *, fast_shutdown=False):
++            assert count == n_envs and fast_shutdown == (n_envs is not None)
 +
 +        def close(self, clear_cache):
 +            assert clear_cache
@@ -3066,8 +4132,9 @@ index 0000000..a49fc0c
 +            release.wait(5)
 +
 +    monkeypatch.setattr(shared_world, "SharedWorld", Scene)
++    monkeypatch.setattr(bridge, "NativeEnv", Scene)
 +    owner, worker = multiprocessing.Pipe()
-+    thread = threading.Thread(target=bridge._worker, args=(worker, {}, 4))
++    thread = threading.Thread(target=bridge._worker, args=(worker, {}, n_envs))
 +    thread.start()
 +    try:
 +        assert owner.poll(5) and owner.recv() == (True, None)
@@ -3079,6 +4146,22 @@ index 0000000..a49fc0c
 +        owner.close()
 +        thread.join(5)
 +    assert not thread.is_alive()
++
++
++@pytest.mark.parametrize("use_fabric", [False, True])
++def test_reset_publishes_current_articulation_transforms_without_stepping(use_fabric):
++    events = []
++    sim = SimpleNamespace(
++        forward=lambda: events.append("fabric"),
++        physics_sim_view=SimpleNamespace(update_articulations_kinematic=lambda: events.append("kinematics")),
++    )
++    env = SimpleNamespace(
++        use_fabric=use_fabric,
++        sim=SimpleNamespace(sim=sim),
++        physics_interface=SimpleNamespace(update_transformations=lambda *args: events.append(("usd", args))),
++    )
++    shared_world._publish_reset_transforms(env)
++    assert events == (["fabric"] if use_fabric else ["kinematics", ("usd", (False, True))])
 +
 +
 +def test_shared_frames_latch_independent_rewards_done_and_terminal_observation(monkeypatch):
@@ -3466,6 +4549,127 @@ index 0000000..a49fc0c
 +    world.env = SimpleNamespace(render=lambda: None, obs_manager=SimpleNamespace(get_obs=not_ready))
 +    with pytest.raises(RuntimeError, match="not ready after 1 renders.*camera A rgb empty"):
 +        world._capture([0])
++
++
++
++def test_swh_barrier_requires_each_selected_product_from_post_change_update():
++    barrier = shared_world._CameraFrameBarrier(["left", "right"])
++    barrier.rendered("left", 40)
++    barrier.rendered("right", 40)
++    assert not barrier.ready()
++    barrier.pre_update(41)
++    barrier.pre_update(42)
++    barrier.rendered("left", 41)
++    barrier.rendered("unrelated", 100)
++    assert not barrier.ready()
++    barrier.rendered("right", 40)
++    assert not barrier.ready()
++    barrier.rendered("right", 41)
++    assert barrier.ready()
++
++
++def test_per_camera_capture_waits_before_read_and_keeps_peer(monkeypatch):
++    import sys
++    monkeypatch.setitem(sys.modules, "env.camera_manager.capture.camera_view",
++                        SimpleNamespace(CameraNotReady=type("CameraNotReady", (RuntimeError,), {})))
++    scene = object.__new__(shared_world.SharedWorld)
++    scene._per_camera = True
++    events = []
++    scene.env = SimpleNamespace(obs_manager=SimpleNamespace(
++        get_obs=lambda **kw: events.append(("read", kw["env_idx_list"])) or {1: {"instruction": "task"}}
++    ))
++    scene._last_obs = ["peer", None]
++    monkeypatch.setattr(shared_world, "_render_camera_products", lambda env, lanes: events.append(("barrier", lanes)))
++    monkeypatch.setattr(shared_world, "_training_observation", lambda raw, instruction: "current")
++    scene._capture([1])
++    assert events == [("barrier", [1]), ("read", [1])]
++    assert scene._last_obs == ["peer", "current"]
++
++
++def test_swh_barrier_times_out_when_product_never_completes(monkeypatch):
++    import sys
++    from types import ModuleType
++
++    carb = ModuleType("carb")
++    carb.eventdispatcher = ModuleType("carb.eventdispatcher")
++    carb.eventdispatcher.get_eventdispatcher = lambda: SimpleNamespace(observe_event=lambda **kw: object())
++    omni = ModuleType("omni")
++    omni.kit = ModuleType("omni.kit")
++    omni.kit.app = ModuleType("omni.kit.app")
++    omni.kit.app.GLOBAL_EVENT_PRE_UPDATE = "pre"
++    omni.usd = ModuleType("omni.usd")
++    omni.usd.StageRenderingEventType = SimpleNamespace(NEW_FRAME=1)
++    omni.usd.get_context = lambda: SimpleNamespace(get_rendering_event_stream=lambda: SimpleNamespace(
++        create_subscription_to_pop_by_type=lambda *args, **kwargs: object()
++    ))
++    omni.syntheticdata = ModuleType("omni.syntheticdata")
++    omni.syntheticdata._syntheticdata = SimpleNamespace(acquire_syntheticdata_interface=lambda: object())
++    for name, value in (("carb", carb), ("carb.eventdispatcher", carb.eventdispatcher),
++                        ("omni", omni), ("omni.kit", omni.kit), ("omni.kit.app", omni.kit.app),
++                        ("omni.usd", omni.usd), ("omni.syntheticdata", omni.syntheticdata)):
++        monkeypatch.setitem(sys.modules, name, value)
++    calls = []
++    view = SimpleNamespace(_render_product_path="camera")
++    env = SimpleNamespace(capture_manager=SimpleNamespace(_camera_views=[[view]], num_cams=1),
++                          render=lambda: calls.append("render"))
++    with pytest.raises(TimeoutError, match="camera products"):
++        shared_world._render_camera_products(env, [0])
++    assert len(calls) == 30
++
++
++def test_publish_selected_rigid_preserves_velocity_and_does_not_touch_peers(monkeypatch):
++    import sys
++    from types import ModuleType
++
++    class Value:
++        def __init__(self, value):
++            self.value = value
++
++        def clone(self):
++            return Value(self.value)
++
++    class Body:
++        def __init__(self, name):
++            self.name = name
++            self.linear, self.angular = Value(3), Value(4)
++            self._rigid_prim_view = self
++
++        def get_world_poses(self):
++            return "position", "orientation"
++
++        def get_linear_velocity(self):
++            return self.linear
++
++        def get_angular_velocity(self):
++            return self.angular
++
++        def set_linear_velocity(self, value):
++            self.linear = value
++
++        def set_angular_velocity(self, value):
++            self.angular = value
++
++    peer, selected = Body("peer"), Body("selected")
++    calls = []
++
++    class XFormPrim:
++        @staticmethod
++        def set_world_poses(view, *, positions, orientations, usd):
++            calls.append((view.name, positions, orientations, usd))
++            view.linear.value = view.angular.value = 0
++
++    isaacsim = ModuleType("isaacsim")
++    isaacsim.core = ModuleType("isaacsim.core")
++    isaacsim.core.prims = ModuleType("isaacsim.core.prims")
++    isaacsim.core.prims.XFormPrim = XFormPrim
++    for name, module in (("isaacsim", isaacsim), ("isaacsim.core", isaacsim.core),
++                         ("isaacsim.core.prims", isaacsim.core.prims)):
++        monkeypatch.setitem(sys.modules, name, module)
++    monkeypatch.setattr(shared_world, "_active_rigid_bodies", lambda scene, lane: {"body": [peer, selected][lane]})
++    shared_world._publish_selected_rigid_to_usd(SimpleNamespace(scene_manager=None), [1])
++    assert calls == [("selected", "position", "orientation", True)]
++    assert (selected.linear.value, selected.angular.value) == (3, 4)
++    assert (peer.linear.value, peer.angular.value) == (3, 4)
 diff --git a/tests/test_worker_lifecycle.py b/tests/test_worker_lifecycle.py
 new file mode 100644
 index 0000000..88cd992
