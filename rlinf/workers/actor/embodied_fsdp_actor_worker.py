@@ -485,11 +485,17 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             import json
             from pathlib import Path
             marker = Path(save_path) / f"dm05_cot_manager_rank{self._rank}.json"
-            marker.write_text(json.dumps({
-                "value_warmup_complete": bool(getattr(self, "_r6_warmed", False)),
-                "optimizer_steps": self.optimizer_steps,
-                "grad_scaler": self.grad_scaler.state_dict(),
-            }))
+            def write_marker():
+                marker.write_text(json.dumps({
+                    "value_warmup_complete": bool(getattr(self, "_r6_warmed", False)),
+                    "optimizer_steps": self.optimizer_steps,
+                    "grad_scaler": self.grad_scaler.state_dict(),
+                }))
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                from rlinf.hybrid_engines.fsdp.dm05_stream_checkpoint import collective_call
+                collective_call(write_marker, "actor manager metadata write")
+            else:
+                write_marker()
 
     def load_checkpoint(self, load_path: str) -> None:
         use_marker = self._uses_dm05_cot() and not self.cfg.actor.get("fsdp_config", {}).get("stream_checkpoint", False)
@@ -497,11 +503,21 @@ class EmbodiedFSDPActor(FSDPModelManager, Worker):
             import json
             from pathlib import Path
             marker = Path(load_path) / f"dm05_cot_manager_rank{self._rank}.json"
-            if not marker.is_file():
-                raise RuntimeError(f"Missing DM05 CoT warmup marker: {marker}")
-            metadata = json.loads(marker.read_text())
-            if not {"value_warmup_complete", "optimizer_steps", "grad_scaler"} <= metadata.keys():
-                raise RuntimeError(f"Invalid DM05 CoT manager metadata: {marker}")
+            def read_marker():
+                if not marker.is_file():
+                    raise RuntimeError(f"Missing DM05 CoT warmup marker: {marker}")
+                metadata = json.loads(marker.read_text())
+                if (not {"value_warmup_complete", "optimizer_steps", "grad_scaler"} <= metadata.keys()
+                        or type(metadata["value_warmup_complete"]) is not bool
+                        or type(metadata["optimizer_steps"]) is not int
+                        or not isinstance(metadata["grad_scaler"], dict)):
+                    raise RuntimeError(f"Invalid DM05 CoT manager metadata: {marker}")
+                return metadata
+            if torch.distributed.is_available() and torch.distributed.is_initialized():
+                from rlinf.hybrid_engines.fsdp.dm05_stream_checkpoint import collective_call
+                metadata = collective_call(read_marker, "actor manager metadata read")
+            else:
+                metadata = read_marker()
         super().load_checkpoint(load_path)
         if use_marker:
             self._r6_warmed = bool(metadata["value_warmup_complete"])

@@ -406,10 +406,16 @@ class FSDPModelManager:
         if self._cfg.fsdp_config.get("stream_checkpoint", False):
             import json
             from pathlib import Path
-            from rlinf.hybrid_engines.fsdp.dm05_stream_checkpoint import load
-            metadata = json.loads((Path(load_path) / "stream_v1/manager.json").read_text())
-            if not {"optimizer_steps", "grad_scaler", "value_warmup_complete"} <= metadata.keys():
-                raise ValueError("Incomplete DM05 stream checkpoint manager metadata")
+            from rlinf.hybrid_engines.fsdp.dm05_stream_checkpoint import collective_call, load
+            def read_manager_metadata():
+                metadata = json.loads((Path(load_path) / "stream_v1/manager.json").read_text())
+                if (not {"optimizer_steps", "grad_scaler", "value_warmup_complete"} <= metadata.keys()
+                        or type(metadata["optimizer_steps"]) is not int
+                        or not isinstance(metadata["grad_scaler"], dict)
+                        or type(metadata["value_warmup_complete"]) is not bool):
+                    raise ValueError("Incomplete or invalid DM05 stream checkpoint manager metadata")
+                return metadata
+            metadata = collective_call(read_manager_metadata, "manager metadata read")
             load(self.model, self.optimizer, self.lr_scheduler, load_path)
             self.optimizer_steps = metadata["optimizer_steps"]
             self._r6_warmed = bool(metadata["value_warmup_complete"])
@@ -445,22 +451,28 @@ class FSDPModelManager:
                 import json
                 from pathlib import Path
 
-                from rlinf.hybrid_engines.fsdp.dm05_stream_checkpoint import save
+                from rlinf.hybrid_engines.fsdp.dm05_stream_checkpoint import (
+                    collective_call,
+                    save,
+                )
 
                 save(self.model, self.optimizer, self.lr_scheduler, save_path, step)
-                if self._rank == 0:
-                    (Path(save_path) / "stream_v1/manager.json").write_text(
-                        json.dumps(
-                            {
-                                "optimizer_steps": self.optimizer_steps,
-                                "grad_scaler": self.grad_scaler.state_dict(),
-                                "value_warmup_complete": bool(
-                                    getattr(self, "_r6_warmed", False)
-                                ),
-                            }
+
+                def write_manager_metadata():
+                    if self._rank == 0:
+                        (Path(save_path) / "stream_v1/manager.json").write_text(
+                            json.dumps(
+                                {
+                                    "optimizer_steps": self.optimizer_steps,
+                                    "grad_scaler": self.grad_scaler.state_dict(),
+                                    "value_warmup_complete": bool(
+                                        getattr(self, "_r6_warmed", False)
+                                    ),
+                                }
+                            )
                         )
-                    )
-                torch.distributed.barrier()
+
+                collective_call(write_manager_metadata, "manager metadata write")
             else:
                 self._strategy.save_checkpoint(
                     self.model,
