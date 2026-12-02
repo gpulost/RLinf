@@ -45,6 +45,11 @@ def configure_closed_loop(cfg):
         "ae_velocity_graph": True, "ae_prefix_stage_once": True,
         "delimiter_ids_cache": True, "blocked_index_reuse": True,
     }
+    # The worker merges the struct-locked actor model and rollout model.
+    # Declare the same keys with safe defaults in the actor template.
+    cfg.actor.model.inference_optimizations = {
+        key: False for key in cfg.rollout.model.inference_optimizations
+    }
 
 
 def validate_topology(ranks, worlds, lanes):
