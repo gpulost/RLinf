@@ -288,14 +288,22 @@ class RoboLabProcess:
         terminal_slots: dict[int, dict[str, np.ndarray]] = {}
         frames: list[np.ndarray] = []
         shared = self.lanes_per_stage < self.num_envs
+        device_actions = None
         for index in range(horizon):
             if self.finished.all():
                 break
             while not self.timeline.is_playing():
                 self.kit_app.update()
             active = ~self.finished
-            action = torch.as_tensor(actions[:, index], device=self.env.device)
-            action[~torch.as_tensor(active, device=self.env.device)] = 0
+            if device_actions is None:
+                # Each step gets a contiguous lane batch. Masking it must leave
+                # the caller's actions intact even when the simulator is on CPU.
+                device_actions = torch.as_tensor(
+                    actions.swapaxes(0, 1).copy(order="C"), device=self.env.device
+                )
+            action = device_actions[index]
+            if self.finished.any():
+                action[torch.as_tensor(self.finished, device=self.env.device)] = 0
             self.last_obs, _, _, _, _ = self.env.step(action)
             if collect_frames:
                 frames.append(self._main_frame(self.last_obs))

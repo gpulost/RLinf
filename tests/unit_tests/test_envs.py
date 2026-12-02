@@ -1896,6 +1896,7 @@ def test_robolab_stopped_stage_observations_while_peer_advances(auto_reset):
             self._env_term_step = {}
             self._has_stepped = True
             self.clock = 0
+            self.actions = []
 
         @property
         def active_env_ids(self):
@@ -1918,6 +1919,7 @@ def test_robolab_stopped_stage_observations_while_peer_advances(auto_reset):
 
         def step(self, action):
             self.clock += 1
+            self.actions.append(action.numpy().copy())
             self.episode_length_buf += 1
             if self.clock == 1:
                 self._env_results[0] = True
@@ -1955,8 +1957,15 @@ def test_robolab_stopped_stage_observations_while_peer_advances(auto_reset):
     actor.score = np.zeros(4, dtype=np.float32)
     actor.episode_indices = np.arange(4)
 
-    result = actor.chunk_step(np.zeros((4, 4, 8)), collect_frames=True)
+    actions = np.arange(4 * 4 * 8, dtype=np.float32).reshape(4, 4, 8)
+    original = actions.copy()
+    result = actor.chunk_step(actions, collect_frames=True)
     assert result["executed_steps"].tolist() == [1, 3, 4, 4]
+    expected = original.copy()
+    expected[0, 1:] = 0
+    expected[1, 3:] = 0
+    np.testing.assert_array_equal(np.stack(actor.env.actions, axis=1), expected)
+    np.testing.assert_array_equal(actions, original)
     assert actor.env.clock == 4
     if auto_reset:
         assert result["final_observation"]["states"][:, 0].tolist() == [6, 18, 24, 34]
