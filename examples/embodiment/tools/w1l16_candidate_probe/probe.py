@@ -47,7 +47,7 @@ def main():
                       'executed': [int(x['executed_steps']) for x in info],
                       'terminated': np.asarray(term).tolist(), 'truncated': np.asarray(trunc).tolist()}
             write_atomic(out/f'chunk-{chunk+1:02}.json',record)
-            if any(record['terminated']) or any(record['truncated']) != (chunk == 13):
+            if record['terminated'] != [False]*16 or record['truncated'] != [chunk == 13]*16:
                 raise RuntimeError('episode ended at a different point; not a comparable sample')
             if record['executed'] != [50]*16:
                 raise RuntimeError('incomplete chunk; cannot claim the 13-chunk state')
