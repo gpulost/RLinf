@@ -116,3 +116,74 @@ def test_aloha_layout_maps_native_bimanual_state_and_action():
     policy_action = torch.tensor(list(range(6)) + [20] + list(range(6, 12)) + [21])
     assert torch.equal(policy_action[to_environment], physical_state)
     assert state_action_permutations("native", [6, 6, 1, 1]) == (None, None)
+
+
+def test_w1_gripper_mapping_uses_meters_and_preserves_input(monkeypatch):
+    from types import SimpleNamespace
+    import numpy as np
+    import rlinf.envs.sim.robodojo.robodojo_env as robodojo
+
+    env = robodojo.RoboDojoEnv.__new__(robodojo.RoboDojoEnv)
+    env.num_envs = 2
+    env.center_crop = False
+    env._state_perm, env._action_perm = robodojo.state_action_permutations("aloha", [6, 6, 1, 1])
+    env.w1_gripper_width_m = 0.08
+    env._elapsed_steps = torch.zeros(2, dtype=torch.long)
+    env._session_ids = None
+    env.ignore_terminations = False
+    env.use_custom_reward = False
+    env.record_metrics = False
+    env.auto_reset = False
+    env.cfg = SimpleNamespace(max_episode_steps=700)
+    image = np.zeros((2, 2, 3), dtype=np.uint8)
+    states = np.stack([np.arange(14, dtype=np.float32), np.arange(14, dtype=np.float32)])
+    states[:, 12:] = [[0.0, 1.0], [0.5, 0.25]]
+    raw_obs = [dict(state=state, full_image=image, instruction="test") for state in states]
+    observed = env._extract_obs_image(raw_obs)["states"]
+    torch.testing.assert_close(observed[:, [6, 13]], torch.tensor([[0.0, 0.08], [0.04, 0.02]]))
+    torch.testing.assert_close(observed[:, 7:13], torch.from_numpy(states[:, 6:12]))
+
+    received = []
+    def remote(actions):
+        received.append(actions.copy())
+        return (raw_obs, [0.0, 0.0], [False, False], [False, False], [{}, {}])
+    env._process = SimpleNamespace(step=SimpleNamespace(remote=remote))
+    monkeypatch.setattr(robodojo.ray, "get", lambda value: value)
+    actions = torch.arange(28, dtype=torch.float32).reshape(2, 1, 14)
+    actions[:, :, 6] = torch.tensor([[0.0], [0.04]])
+    actions[:, :, 13] = torch.tensor([[0.08], [0.10]])
+    before = actions.clone()
+    env.step(actions)
+    torch.testing.assert_close(actions, before)
+    np.testing.assert_allclose(received[0][:, :, [12, 13]], [[[0.0, 1.0]], [[0.5, 1.25]]])
+    np.testing.assert_allclose(received[0][:, :, 6:12], before.numpy()[:, :, 7:13])
+    env.w1_gripper_width_m = None
+    original_observed = env._extract_obs_image(raw_obs)["states"]
+    torch.testing.assert_close(original_observed[:, [6, 13]], torch.from_numpy(states[:, 12:]))
+    env.step(actions)
+    np.testing.assert_allclose(received[1][:, :, [12, 13]], before.numpy()[:, :, [6, 13]])
+
+
+def test_w1_gripper_mapping_is_opt_in_and_requires_compatible_layout(monkeypatch):
+    from omegaconf import OmegaConf
+    from matrix_contract import configure_state_action_order, configure_w1_gripper_width
+    from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
+
+    monkeypatch.setattr(RoboDojoEnv, "_init_env", lambda self: None)
+    cfg = OmegaConf.create({"seed": 0, "group_size": 1, "auto_reset": False,
+        "ignore_terminations": False, "use_rel_reward": False, "use_custom_reward": False,
+        "use_fixed_reset_state_ids": False, "state_action_order": "native",
+        "task_config": {"task_name": "test", "random": True, "action_dims": [6, 6, 1, 1]}})
+    original = RoboDojoEnv(cfg, 1, 0, 1, None)
+    assert original.w1_gripper_width_m is None
+    wrapped = OmegaConf.create({"env": {"train": cfg}})
+    configure_w1_gripper_width(wrapped, "0.08")
+    with pytest.raises(ValueError, match="requires aloha order"):
+        RoboDojoEnv(wrapped.env.train, 1, 0, 1, None)
+    configure_state_action_order(wrapped, "aloha")
+    configured = RoboDojoEnv(wrapped.env.train, 1, 0, 1, None)
+    assert configured.w1_gripper_width_m == 0.08
+    for value in ("nan", "inf", "0", "-1"):
+        configure_w1_gripper_width(wrapped, value)
+        with pytest.raises(ValueError, match="finite and positive"):
+            RoboDojoEnv(wrapped.env.train, 1, 0, 1, None)

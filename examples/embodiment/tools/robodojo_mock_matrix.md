@@ -21,8 +21,11 @@ policy and record hashes of its inputs. The Graph arm loads its model from
 For a W1 policy using the interleaved left-arm, left-gripper, right-arm,
 right-gripper layout with the RoboDojo native layout, set
 `MATRIX_STATE_ACTION_ORDER=aloha` for the adapter. This selects the existing
-bidirectional state and action permutation. Record the policy's normalization
-and physical gripper conventions separately when evaluating task behavior.
+bidirectional state and action permutation. An explicit
+`MATRIX_W1_GRIPPER_WIDTH_M=0.08` additionally maps the simulator gripper's
+unit interval to W1 widths in meters and maps policy widths back to the unit
+interval. This linear endpoint mapping is a diagnostic assumption for the W1
+checkpoint and has not been established as a general mapping between robots.
 
 The `run --output DIR [--repetitions N] [--case w1-l4 ...] ADAPTER [ARGS...]` command runs cases
 serially. It sets `MATRIX_WORLDS`, `MATRIX_LANES`, `MATRIX_GPUS`,

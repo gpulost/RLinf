@@ -61,6 +61,13 @@ def configure_state_action_order(cfg, order):
     cfg.env.train.state_action_order = order
 
 
+def configure_w1_gripper_width(cfg, width):
+    """Optionally map a W1 gripper width to the simulator's unit interval."""
+    if width is None:
+        return
+    cfg.env.train.w1_gripper_width_m = float(width)
+
+
 def validate_topology(ranks, worlds, lanes):
     if len(ranks) != 8 or {r['rank'] for r in ranks} != set(range(8)):
         raise ValueError('expected exactly eight distinct environment ranks')

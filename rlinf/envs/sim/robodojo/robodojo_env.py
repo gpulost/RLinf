@@ -51,6 +51,7 @@ Keep enable_offload false: this adapter exposes terminal offload, not suspend/re
 """
 
 import json
+import math
 import os
 import re
 from pathlib import Path
@@ -313,6 +314,20 @@ class RoboDojoEnv(gym.Env):
         self._state_perm, self._action_perm = state_action_permutations(
             self.state_action_order, cfg.task_config.get("action_dims")
         )
+        width = cfg.get("w1_gripper_width_m")
+        self.w1_gripper_width_m = None if width is None else float(width)
+        if self.w1_gripper_width_m is not None:
+            if not math.isfinite(self.w1_gripper_width_m) or self.w1_gripper_width_m <= 0:
+                raise ValueError("w1_gripper_width_m must be finite and positive")
+            action_dims = cfg.task_config.get("action_dims")
+            if (
+                self.state_action_order != "aloha"
+                or action_dims is None
+                or list(action_dims) != [6, 6, 1, 1]
+            ):
+                raise ValueError(
+                    "W1 gripper scaling requires aloha order and 6,6,1,1 action dimensions"
+                )
         self.record_metrics = record_metrics
         self._is_start = True
         self._process = None
@@ -471,6 +486,8 @@ class RoboDojoEnv(gym.Env):
         )
         if self._state_perm is not None:
             states = states[..., self._state_perm]
+        if self.w1_gripper_width_m is not None:
+            states[..., [6, 13]] *= self.w1_gripper_width_m
         return {
             "main_images": torch.stack(
                 [image_tensor(obs["full_image"]) for obs in raw_obs]
@@ -544,6 +561,9 @@ class RoboDojoEnv(gym.Env):
             raise ValueError(
                 "Actions must have shape (num_envs, positive horizon, action_dim)."
             )
+        if self.w1_gripper_width_m is not None:
+            actions = actions.astype(np.result_type(actions.dtype, np.float32), copy=True)
+            actions[..., [6, 13]] /= self.w1_gripper_width_m
         if self._action_perm is not None:
             actions = actions[..., self._action_perm]
         raw_obs, reward, terminated, truncated, info_list = ray.get(
