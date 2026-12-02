@@ -122,6 +122,9 @@ def register():
   t=time.monotonic();result=orig(self,actions);dt=time.monotonic()-t
   _,_,terminated,truncated,infos=result;info=infos[-1];mask=info.get('executed_mask')
   record={'seed_offset':self.seed_offset,'time':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),'pid':os.getpid(),'instance':id(self),'requested_lanes':int(actions.shape[0]),'horizon':int(actions.shape[1]),'executed':int(mask.sum().item()) if mask is not None else None,'terminated':int(terminated.any(dim=1).sum().item()),'truncated':int(truncated.any(dim=1).sum().item()),'seconds':dt}
+  from episode_telemetry import lane_outcomes
+  if not hasattr(self,'_matrix_episode_indices'):self._matrix_episode_indices=[0]*int(actions.shape[0])
+  record['lanes']=lane_outcomes(terminated,truncated,info,self._matrix_episode_indices,require_complete=os.environ.get('MATRIX_REQUIRE_EPISODE_METRICS')=='1')
   if fingerprints is not None:record['actions']=fingerprints;record['action_batch_sha256']=batch_hash
   with (Path(os.environ['MOCK_OUTPUT'])/f'chunk-{os.getpid()}.jsonl').open('a') as f:f.write(json.dumps(record)+'\n')
   return result

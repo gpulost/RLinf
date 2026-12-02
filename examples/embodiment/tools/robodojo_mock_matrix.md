@@ -21,6 +21,14 @@ unit interval to W1 widths in meters and maps policy widths back to the unit
 interval. This linear endpoint mapping is a diagnostic assumption for the W1
 checkpoint and has not been established as a general mapping between robots.
 
+Each chunk record contains lane indices, episode indices, terminated/truncated
+flags, current success and `episode.success_once`, return and episode length.
+On auto-reset, these are taken from `final_info` before reset; a missing metric
+is JSON null, not a failed episode. Set `MATRIX_REQUIRE_EPISODE_METRICS=1` to
+fail on missing success_once, return or episode length for a completed episode.
+Action hashes are captured at the policy-to-environment boundary, before the
+environment's optional gripper conversion and action permutation.
+
 The `run --output DIR [--repetitions N] [--case w1-l4 ...] ADAPTER [ARGS...]` command runs cases
 serially. It sets `MATRIX_WORLDS`, `MATRIX_LANES`, `MATRIX_GPUS`,
 `MATRIX_TOTAL_ENVS`, and a unique `MATRIX_OUTPUT`. The adapter must apply those
