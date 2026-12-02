@@ -4,11 +4,19 @@ from omegaconf import open_dict
 from matrix_contract import configure_assets_root, configure_workload
 from output_isolation import isolate_outputs
 
-def configure(cfg, checkpoint, output, assets):
+def configure(cfg, checkpoint, output, assets, *, smoke=False):
     output = Path(output)
     with open_dict(cfg):
         configure_assets_root(cfg, assets)
-        configure_workload(cfg, 2, 16)
+        if smoke:
+            cfg.rollout.pipeline_stage_num = 1
+            cfg.env.train.task_config.shared_world = True
+            cfg.env.train.task_config.shared_world_lanes_per_world = 2
+            cfg.env.train.total_num_envs = 2
+            cfg.cluster.component_placement.actor = "0"
+            cfg.cluster.component_placement["env,rollout"] = "0"
+        else:
+            configure_workload(cfg, 2, 16)
         isolate_outputs(cfg, output)
         train = cfg.env.train
         train.state_action_order = "native"
@@ -20,7 +28,7 @@ def configure(cfg, checkpoint, output, assets):
         train.task_config.random = True
         train.seeds_path = None
         train.use_fixed_reset_state_ids = False
-        train.max_steps_per_rollout_epoch = 2400
+        train.max_steps_per_rollout_epoch = 100 if smoke else 2400
         train.rollout_epoch = 1
         if train.max_episode_steps != 700 or train.task_config.max_episode_steps != 700:
             raise ValueError("expected 700-step native and RLinf episode limits")

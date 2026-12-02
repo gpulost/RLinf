@@ -81,3 +81,10 @@ def test_config_uses_native_and_does_not_collect_ppo_data(tmp_path):
     assert out.rollout.collect_prev_infos is False
     assert out.rollout.collect_final_values is False
     assert out.rollout.enable_offload is False
+    out.cluster = {"component_placement": {"actor": "0-7", "env,rollout": "0-7"}}
+    smoke = configure(out, "/tmp/ckpt", tmp_path, "/tmp/assets", smoke=True)
+    assert smoke.env.train.total_num_envs == 2
+    assert smoke.env.train.task_config.shared_world_lanes_per_world == 2
+    assert smoke.env.train.max_steps_per_rollout_epoch == 100
+    assert smoke.cluster.component_placement.actor == "0"
+    assert smoke.cluster.component_placement["env,rollout"] == "0"
