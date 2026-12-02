@@ -4,7 +4,7 @@ import ray
 from omegaconf import OmegaConf,open_dict
 from mock_ext import register
 from output_isolation import isolate_outputs
-from matrix_contract import configure_closed_loop, configure_inference_pair, configure_workload, configure_state_action_order, configure_w1_gripper_width, parse_gpu_map, validate_import_source, validate_topology, SCHEMA
+from matrix_contract import configure_assets_root, configure_closed_loop, configure_inference_pair, configure_workload, configure_state_action_order, configure_w1_gripper_width, parse_gpu_map, validate_import_source, validate_topology, SCHEMA
 register()
 import rlinf,robodojo_runtime
 imports={'rlinf':rlinf.__file__,'robodojo_runtime':robodojo_runtime.__file__}
@@ -16,8 +16,9 @@ from rlinf.scheduler import Cluster,Channel
 from rlinf.utils.placement import HybridComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
-p=Path(os.environ['MOCK_OUTPUT']);cfg=OmegaConf.load('/dexmal-jingxinghui-data/operations/robodojo-shared-world-20261201/candidate-config-shared-v18.yaml')
+p=Path(os.environ['MOCK_OUTPUT']);cfg=OmegaConf.load(os.environ.get('MATRIX_CONFIG_PATH','/dexmal-jingxinghui-data/operations/robodojo-shared-world-20261201/candidate-config-shared-v18.yaml'))
 with open_dict(cfg):
+ configure_assets_root(cfg, os.environ.get('MATRIX_ASSETS_ROOT_OVERRIDE'))
  reset_concurrency=int(os.environ['MATRIX_RESET_CONCURRENCY']) if os.environ.get('MATRIX_RESET_CONCURRENCY') else None
  configure_workload(cfg,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']),reset_concurrency)
  configure_state_action_order(cfg, os.environ.get('MATRIX_STATE_ACTION_ORDER'))

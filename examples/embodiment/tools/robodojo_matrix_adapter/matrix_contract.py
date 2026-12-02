@@ -2,6 +2,13 @@
 SCHEMA = 'one-stage-multiworld-v1'
 
 
+def configure_assets_root(cfg, assets_root):
+    """Apply an explicit assets override to the worker configs."""
+    if assets_root:
+        cfg.env.train.assets_path = assets_root
+        cfg.env.eval.assets_path = assets_root
+
+
 def configure_inference_pair(cfg, arm, seeds_path):
     """Use identical fixed resets only when an inference comparison is requested."""
     if arm is None:
