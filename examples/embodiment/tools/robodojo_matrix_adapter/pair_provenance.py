@@ -47,8 +47,11 @@ def checkpoint_inventory(root):
         files.append(item)
     if not files:
         raise RuntimeError(f'checkpoint directory is empty: {root}')
+    receipt_path = root / 'download-receipt.json'
+    receipt = json.loads(receipt_path.read_text()) if receipt_path.is_file() else None
     return {'path': str(root), 'files': files,
-            'scope': 'file sizes/mtimes and JSON hashes; weight bytes are not hashed'}
+            'receipt_claimed_sha256': receipt.get('sha256') if isinstance(receipt, dict) else None,
+            'scope': 'file sizes/mtimes and JSON hashes; weight bytes are not hashed; receipt digest is not reverified'}
 
 
 def write_for_policy(policy, cfg):
