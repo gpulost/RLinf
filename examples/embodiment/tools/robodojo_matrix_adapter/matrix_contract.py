@@ -1,0 +1,29 @@
+"""Validate the live one-stage/multiworld topology, not just its configuration."""
+SCHEMA = 'one-stage-multiworld-v1'
+
+
+def validate_topology(ranks, worlds, lanes):
+    if len(ranks) != 8 or {r['rank'] for r in ranks} != set(range(8)):
+        raise ValueError('expected exactly eight distinct environment ranks')
+    pids = []
+    for rank in ranks:
+        if rank['stage_count'] != 1 or len(rank['stages']) != 1:
+            raise ValueError(f"rank {rank['rank']}: expected exactly one stage")
+        stage = rank['stages'][0]
+        if len(stage) != worlds:
+            raise ValueError(f"rank {rank['rank']}: wrong actual world count")
+        for world in stage:
+            if type(world['pid']) is not int or world['pid'] <= 0 or world['lanes'] != lanes:
+                raise ValueError(f"rank {rank['rank']}: invalid world identity or lane count")
+            pids.append(world['pid'])
+    if len(set(pids)) != len(pids):
+        raise ValueError('world process identities must be unique across ranks')
+
+
+def configure_workload(cfg, worlds, lanes):
+    if worlds not in (1, 2, 4) or lanes not in (4, 8, 16):
+        raise ValueError('unsupported matrix dimensions')
+    cfg.env.train.task_config.shared_world = True
+    cfg.rollout.pipeline_stage_num = 1
+    cfg.env.train.task_config.shared_world_lanes_per_world = lanes
+    cfg.env.train.total_num_envs = 8 * worlds * lanes

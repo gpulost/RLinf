@@ -80,6 +80,14 @@ def run(args):
 def read_run(directory):
     case = json.loads((directory / 'case.json').read_text())
     result = json.loads((directory / 'result.json').read_text())
+    if result.get('schema') != 'one-stage-multiworld-v1':
+        raise ValueError(f'{directory}: incompatible matrix topology schema')
+    topology = json.loads((directory / 'topology.json').read_text())
+    sys.path.insert(0, str(Path(__file__).parent / 'robodojo_matrix_adapter'))
+    from matrix_contract import validate_topology
+    if topology.get('schema') != result['schema']:
+        raise ValueError(f'{directory}: topology schema mismatch')
+    validate_topology(topology['ranks'],case['worlds_per_gpu'],case['lanes_per_world'])
     resident = json.loads((directory / 'resident.json').read_text())
     ranks = resident['ranks']
     if len(ranks) != GPUS or {r['rank'] for r in ranks} != set(range(GPUS)):
@@ -87,7 +95,7 @@ def read_run(directory):
     if len({r['gpu_uuid'] for r in ranks}) != GPUS:
         raise ValueError(f'{directory}: ranks do not map to distinct GPUs')
     for rank in ranks:
-        if (not rank['verified_start'] or not rank['verified_end'] or
+        if (rank.get('stage_count') != 1 or rank.get('start', {}).get('stage_count') != 1 or not rank['verified_start'] or not rank['verified_end'] or
             rank['cuda_parameter_bytes'] <= 0 or rank['non_cuda_parameter_bytes'] != 0):
             raise ValueError(f'{directory}: residency check failed for rank {rank["rank"]}')
     if result['rollout_seconds'] <= 0 or result['executed_steps'] < 0:
