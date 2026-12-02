@@ -239,6 +239,8 @@ jobs:
               - 'rlinf/runners/async_agent_runner.py'
               # test_data.py loads this script to test reward split preprocessing.
               - 'examples/reward/preprocess_reward_dataset.py'
+              # The paired-inference unit tests exercise the matrix launcher.
+              - 'examples/embodiment/tools/robodojo_matrix_adapter/**'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'

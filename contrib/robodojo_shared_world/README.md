@@ -24,3 +24,32 @@ git -C /path/to/RoboDojo apply /path/to/RLinf/contrib/robodojo_shared_world/runt
 Candidate camera readiness 超时后至多重建一次。正常回收并成功应用初态后才提交 lane RNG。这一路径通过了 CPU 回归和单 GPU 上的一次重建、连续耗尽重试次数及 cleanup 故障测试。
 
 Random reset 在 candidate 物理稳定性检查失败时只重采失败 lane，各次尝试共享 deadline，camera 超时重建时使用同一输入。固定 seed 模式原样使用调用者给出的 seed。这些分支经过 CPU 回归和受控 GPU 故障注入验证。
+
+### 矩阵启动路径
+
+`examples/embodiment/tools/robodojo_matrix_adapter/run.sh` 接受以下环境变量：
+
+- `MATRIX_RLINF_ROOT` 和 `MATRIX_RUNTIME_ROOT`：必填，分别指向包含 `rlinf/` 和 `robodojo_runtime/` 的源码 checkout。启动时记录 commit 与工作树状态，并在 driver 中检查实际 import 来源。
+- `MATRIX_CONFIG_PATH`：实测 workload 的 resolved YAML 路径。调用方需自行提供对应模型、checkpoint、拓扑和采集参数的配置；本仓不包含原任务私有配置和 checkpoint。
+- `ROBODOJO_ASSETS_ROOT`：包含 `Assets/` 的目录。显式设置时也会覆盖 YAML 中的 train/eval `assets_path`，因为 worker 优先读取该配置。
+- `MATRIX_PYTHON`：已安装 simulator、Ray、RLinf 和模型依赖的 Python 可执行文件。
+- `MATRIX_TRITON_OVERLAY`：可选的 Triton overlay 目录；显式设为空字符串可关闭 overlay，使用 Python 环境已有的 Triton。
+
+不设置上述可选变量时保留原有实验机路径和 YAML 中的资产配置。使用其它机器时应显式设置；仅设置源码路径并不能完成环境安装，YAML 内的 checkpoint、seed 等路径也须自行适配。所有模式都需要 `PAIR_BASE_DEXBOTIC_ROOT`、`PAIR_ABLATION_ROOT` 中的真实模型及 ablation 源码；在原实验机以外需显式设置这两个路径。graph 模式还需要匹配的 `GRAPH_DEXBOTIC_ROOT` 和 checkpoint。运行脚本需要已有独占的 8 GPU 和 Isaac Sim 环境，不负责资源申请；此处仅参数化路径，未验证其它镜像或 checkpoint 的 GPU rollout。
+
+例如，在已准备好上述外部依赖和配置的机器上，从 RLinf checkout 根目录启动 2 World × 16 lane：
+
+```bash
+export MATRIX_RLINF_ROOT="$PWD"
+export MATRIX_RUNTIME_ROOT=/path/to/robodojo-runtime
+export MATRIX_CONFIG_PATH=/path/to/resolved-workload.yaml
+export ROBODOJO_ASSETS_ROOT=/path/to/robodojo-assets
+export MATRIX_PYTHON=/path/to/isaac-environment/bin/python
+export MATRIX_TRITON_OVERLAY=''  # 使用 Python 环境中的 Triton
+export PAIR_BASE_DEXBOTIC_ROOT=/path/to/dexbotic-source
+export PAIR_ABLATION_ROOT=/path/to/ablation-runtime
+export MATRIX_OUTPUT=/path/to/new-private-output
+export MATRIX_WORLDS=2 MATRIX_LANES=16 MATRIX_TOTAL_ENVS=256
+mkdir -p "$MATRIX_OUTPUT"
+bash examples/embodiment/tools/robodojo_matrix_adapter/run.sh
+```
