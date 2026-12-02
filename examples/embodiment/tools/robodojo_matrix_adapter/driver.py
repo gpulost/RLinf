@@ -4,7 +4,13 @@ import ray
 from omegaconf import OmegaConf,open_dict
 from mock_ext import register
 from output_isolation import isolate_outputs
+from matrix_contract import configure_workload, validate_import_source, validate_topology, SCHEMA
 register()
+import rlinf,robodojo_runtime
+imports={'rlinf':rlinf.__file__,'robodojo_runtime':robodojo_runtime.__file__}
+for name,root_env in (('rlinf','MATRIX_RLINF_ROOT'),('robodojo_runtime','MATRIX_RUNTIME_ROOT')):
+ validate_import_source(name,imports[name],os.environ[root_env])
+(Path(os.environ['MOCK_OUTPUT'])/'imports.json').write_text(json.dumps(imports,indent=2))
 from rlinf.config import validate_cfg
 from rlinf.scheduler import Cluster,Channel
 from rlinf.utils.placement import HybridComponentPlacement
@@ -12,9 +18,8 @@ from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 p=Path(os.environ['MOCK_OUTPUT']);cfg=OmegaConf.load('/dexmal-jingxinghui-data/operations/robodojo-shared-world-20261201/candidate-config-shared-v18.yaml')
 with open_dict(cfg):
- cfg.env.train.task_config.shared_world=True;cfg.env.eval.task_config.shared_world=True
- cfg.rollout.pipeline_stage_num=int(os.environ['MATRIX_WORLDS'])
- cfg.env.train.total_num_envs=int(os.environ['MATRIX_TOTAL_ENVS'])
+ configure_workload(cfg,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']))
+ if cfg.env.train.total_num_envs != int(os.environ['MATRIX_TOTAL_ENVS']):raise ValueError('total environment count disagrees with matrix case')
  cfg=isolate_outputs(cfg,p)
 cfg=validate_cfg(cfg);(p/'resolved-config.yaml').write_text(OmegaConf.to_yaml(cfg,resolve=True))
 start=time.monotonic();cluster=Cluster(cluster_cfg=cfg.cluster,distributed_log_dir=cfg.runner.per_worker_log_path);place=HybridComponentPlacement(cfg,cluster)
@@ -29,27 +34,33 @@ def drain():
    print('SINK_ERROR',type(e).__name__,str(e),flush=True);break
 threading.Thread(target=drain,daemon=True).start();init=time.monotonic()
 try:
- r=roll.init_worker();e=env.init_worker();r.wait();e.wait();start_resident=roll.matrix_resident().wait();ready=time.monotonic();print('MOCK_READY_SECONDS',ready-init,flush=True)
+ r=roll.init_worker();e=env.init_worker();r.wait();e.wait();start_resident=roll.matrix_resident().wait();topology=env.matrix_topology().wait();validate_topology(topology,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']));(p/'topology.json').write_text(json.dumps({'schema':SCHEMA,'ranks':topology},indent=2));ready=time.monotonic();print('MOCK_READY_SECONDS',ready-init,flush=True)
  env.set_global_step(0).wait();roll.set_global_step(0).wait();run=time.monotonic()
  eh=env.interact(input_channel=env_chan,rollout_channel=roll_chan,reward_channel=None);rh=roll.generate(input_channel=roll_chan,output_channel=env_chan,actor_channel=actor_chan)
- env_results=eh.wait();rh.wait();end=time.monotonic();end_resident=roll.matrix_resident().wait();print('MOCK_ROLLOUT_SECONDS',end-run,'TOTAL_SINCE_DRIVER',end-start,'SINK_COUNTS',counts,flush=True)
+ env_results=eh.wait();rh.wait();end=time.monotonic();end_resident=roll.matrix_resident().wait();end_topology=env.matrix_topology().wait();validate_topology(end_topology,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']));
+ if end_topology!=topology:raise RuntimeError('world topology changed during rollout')
+ print('MOCK_ROLLOUT_SECONDS',end-run,'TOTAL_SINCE_DRIVER',end-start,'SINK_COUNTS',counts,flush=True)
  def gpu_map():
   data=subprocess.check_output(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader,nounits'],text=True)
   return {int(a.strip()):b.strip() for a,b in (line.split(',') for line in data.splitlines() if line.strip())}
  gpu_by_pid=gpu_map();starts={x['rank']:x for x in start_resident};ranks=[]
  for item in end_resident:
   before=starts[item['rank']];uuid=gpu_by_pid.get(item['pid'])
-  if not uuid or before['pid']!=item['pid'] or before['cuda_parameter_bytes']!=item['cuda_parameter_bytes'] or item['non_cuda_parameter_bytes'] or before['non_cuda_parameter_bytes']:
+  if item['stage_count']!=1 or before['stage_count']!=1 or not uuid or before['pid']!=item['pid'] or before['cuda_parameter_bytes']!=item['cuda_parameter_bytes'] or item['non_cuda_parameter_bytes'] or before['non_cuda_parameter_bytes']:
    raise RuntimeError(f'residency changed or missing: {before} {item} uuid={uuid}')
   ranks.append(dict(item,gpu_uuid=uuid,verified_start=True,verified_end=True,start=before))
  if len(ranks)!=8 or len({x['gpu_uuid'] for x in ranks})!=8:raise RuntimeError('expected exactly one policy on each of eight GPUs')
+ rank_gpu={x['rank']:x['gpu_uuid'] for x in ranks}
+ for entry in topology:
+  for world in entry['stages'][0]:
+   if gpu_by_pid.get(world['pid']) != rank_gpu[entry['rank']]:raise RuntimeError(f'world GPU does not match policy rank: {entry} {gpu_by_pid.get(world["pid"])}')
  (p/'resident.json').write_text(json.dumps({'ranks':ranks},indent=2))
  records=[json.loads(line) for path in p.glob('chunk-*.jsonl') for line in path.read_text().splitlines()]
- expected=8*int(os.environ['MATRIX_WORLDS'])*48
- if len(records)!=expected or any(x['executed'] is None or x['horizon']!=50 or x['requested_lanes']!=int(os.environ['MATRIX_LANES']) for x in records):
+ expected=8*48
+ if len(records)!=expected or any(x['executed'] is None or x['horizon']!=50 or x['requested_lanes']!=int(os.environ['MATRIX_LANES'])*int(os.environ['MATRIX_WORLDS']) for x in records):
   raise RuntimeError(f'chunk instrumentation mismatch: {len(records)} vs {expected}')
  executed=sum(x['executed'] for x in records);resets=sum(x['terminated']+x['truncated'] for x in records)
- (p/'result.json').write_text(json.dumps({'initialization_seconds':ready-init,'rollout_seconds':end-run,'executed_steps':executed,'resets':resets,'chunk_batches':len(records),'total_seconds':end-start,'sink_counts':counts,'env_result_ranks':len(env_results)},indent=2))
+ (p/'result.json').write_text(json.dumps({'schema':SCHEMA,'initialization_seconds':ready-init,'rollout_seconds':end-run,'executed_steps':executed,'resets':resets,'chunk_batches':len(records),'total_seconds':end-start,'sink_counts':counts,'env_result_ranks':len(env_results)},indent=2))
 except BaseException:
  traceback.print_exc();raise
 finally:
