@@ -44,19 +44,24 @@ cfg=validate_cfg(cfg);(p/'resolved-config.yaml').write_text(OmegaConf.to_yaml(cf
 start=time.monotonic();cluster=Cluster(cluster_cfg=cfg.cluster,distributed_log_dir=cfg.runner.per_worker_log_path);place=HybridComponentPlacement(cfg,cluster)
 roll=MultiStepRolloutWorker.create_group(cfg).launch(cluster,name=cfg.rollout.group_name,placement_strategy=place.get_strategy('rollout'))
 env=EnvWorker.create_group(cfg).launch(cluster,name=cfg.env.group_name,placement_strategy=place.get_strategy('env'))
-actor_chan=Channel.create('MockActor');env_chan=Channel.create('Env');roll_chan=Channel.create('Rollout');counts={};stop=threading.Event()
+actor_chan=Channel.create('MockActor');env_chan=Channel.create('Env');roll_chan=Channel.create('Rollout');counts={};sink_errors=[];stop=threading.Event()
 def drain():
  while not stop.is_set():
   try:
    item=actor_chan.get();k=type(item).__name__;counts[k]=counts.get(k,0)+1
   except Exception as e:
-   print('SINK_ERROR',type(e).__name__,str(e),flush=True);break
+   sink_errors.append(type(e).__name__);print('SINK_ERROR',type(e).__name__,str(e),flush=True);break
 threading.Thread(target=drain,daemon=True).start();init=time.monotonic()
 try:
  r=roll.init_worker();e=env.init_worker();r.wait();e.wait();start_resident=roll.matrix_resident().wait();topology=env.matrix_topology().wait();validate_topology(topology,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']));(p/'topology.json').write_text(json.dumps({'schema':SCHEMA,'ranks':topology},indent=2));ready=time.monotonic();print('MOCK_READY_SECONDS',ready-init,flush=True)
  env.set_global_step(0).wait();roll.set_global_step(0).wait();run=time.monotonic()
  eh=env.interact(input_channel=env_chan,rollout_channel=roll_chan,reward_channel=None);rh=roll.generate(input_channel=roll_chan,output_channel=env_chan,actor_channel=actor_chan)
- env_results=eh.wait();rh.wait();end=time.monotonic();end_resident=roll.matrix_resident().wait();end_topology=env.matrix_topology().wait();validate_topology(end_topology,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']));
+ env_results=eh.wait();rh.wait();end=time.monotonic()
+ if os.environ.get('CLOSED_LOOP_POLICY')=='1':
+  deadline=time.monotonic()+60
+  while time.monotonic()<deadline and not sink_errors and (counts.get('PolicyPart',0)<384 or counts.get('EnvPart',0)<384):time.sleep(.05)
+  if sink_errors or counts.get('PolicyPart',0)!=384 or counts.get('EnvPart',0)!=384:raise RuntimeError(f'trajectory sink incomplete: {counts} errors={sink_errors}')
+ end_resident=roll.matrix_resident().wait();end_topology=env.matrix_topology().wait();validate_topology(end_topology,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']));
  if end_topology!=topology:raise RuntimeError('world topology changed during rollout')
  print('MOCK_ROLLOUT_SECONDS',end-run,'TOTAL_SINCE_DRIVER',end-start,'SINK_COUNTS',counts,flush=True)
  def gpu_map():
