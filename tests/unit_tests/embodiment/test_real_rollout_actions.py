@@ -72,3 +72,19 @@ def test_closed_loop_config_enables_sampled_graphs():
     assert cfg.rollout.model.inference_optimizations == {"enabled":True,"native_decode_graph":True,"ae_velocity_graph":True,"ae_prefix_stage_once":True,"delimiter_ids_cache":True,"blocked_index_reuse":True}
     train.rollout_epoch=2
     with pytest.raises(ValueError,match="schedule"):configure_closed_loop(cfg)
+
+
+def test_actual_omegaconf_struct_model_merge():
+    from omegaconf import OmegaConf, open_dict
+    from matrix_contract import configure_inference_pair, configure_closed_loop
+    config = OmegaConf.create({"actor":{"model":{"num_action_chunks":50,"refresh8":{"native_decode_cuda_graph":False,"cot_token_ppo":True,"text_sampling":"sample"}}},
+        "rollout":{"model":{"refresh8":{"native_decode_cuda_graph":False,"cot_token_ppo":True,"text_sampling":"sample"}}},
+        "env":{"train":{"task_config":{},"max_steps_per_rollout_epoch":2400,"rollout_epoch":1}}})
+    with open_dict(config):
+        configure_inference_pair(config,"graph","unused")
+        configure_closed_loop(config)
+    OmegaConf.set_struct(config,True)
+    merged = OmegaConf.merge(config.actor.model,config.rollout.model)
+    assert merged.inference_optimizations.ae_velocity_graph is True
+    assert merged.inference_optimizations.ae_prefix_stage_once is True
+    assert config.actor.model.inference_optimizations.ae_velocity_graph is False
