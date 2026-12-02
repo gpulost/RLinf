@@ -36,7 +36,7 @@ def register():
    params={};buffers={}
    for name,p in self.hf_model.named_parameters():params[str(p.device)]=params.get(str(p.device),0)+p.numel()*p.element_size()
    for name,b in self.hf_model.named_buffers():buffers[str(b.device)]=buffers.get(str(b.device),0)+b.numel()*b.element_size()
-   return {'rank':self._rank,'pid':os.getpid(),'cuda_parameter_bytes':sum(v for k,v in params.items() if k.startswith('cuda')),'non_cuda_parameter_bytes':sum(v for k,v in params.items() if not k.startswith('cuda')),'parameter_bytes_by_device':params,'buffer_bytes_by_device':buffers,'cuda_allocated':torch.cuda.memory_allocated(),'cuda_reserved':torch.cuda.memory_reserved()}
+   return {'rank':self._rank,'stage_count':self.num_pipeline_stages,'pid':os.getpid(),'cuda_parameter_bytes':sum(v for k,v in params.items() if k.startswith('cuda')),'non_cuda_parameter_bytes':sum(v for k,v in params.items() if not k.startswith('cuda')),'parameter_bytes_by_device':params,'buffer_bytes_by_device':buffers,'cuda_allocated':torch.cuda.memory_allocated(),'cuda_reserved':torch.cuda.memory_reserved()}
   MultiStepRolloutWorker.matrix_resident=matrix_resident
   MultiStepRolloutWorker.init_worker=resident_init;MultiStepRolloutWorker._mock_resident_installed=True
  from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
@@ -55,4 +55,13 @@ def register():
    closer=get_env_attr(env,'close')
    if closer is not None:closer()
   return True
+ def matrix_topology(self):
+  import ray
+  stages=[]
+  for env in self.env_list:
+   process=get_env_attr(env,'_process')
+   if process is None:raise RuntimeError('missing RoboDojoProcess for stage')
+   stages.append(ray.get(process.world_topology.remote()))
+  return {'rank':self._rank,'stage_count':len(self.env_list),'stages':stages}
+ EnvWorker.matrix_topology=matrix_topology
  EnvWorker.close_mock=close_mock

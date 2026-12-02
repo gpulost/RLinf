@@ -1,0 +1,52 @@
+import copy
+import json
+import tempfile
+import importlib.util
+import pathlib
+from types import SimpleNamespace
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[3] / 'examples/embodiment/tools/robodojo_matrix_adapter'
+spec = importlib.util.spec_from_file_location('matrix_contract', ROOT / 'matrix_contract.py')
+contract = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(contract)
+
+class TestOneStageMatrix(unittest.TestCase):
+    def test_all_workload_dimensions(self):
+        for worlds in (1, 2, 4):
+            for lanes in (4, 8, 16):
+                cfg = SimpleNamespace(env=SimpleNamespace(train=SimpleNamespace(task_config=SimpleNamespace())), rollout=SimpleNamespace())
+                contract.configure_workload(cfg, worlds, lanes)
+                self.assertEqual(cfg.rollout.pipeline_stage_num, 1)
+                self.assertEqual(cfg.env.train.task_config.shared_world_lanes_per_world, lanes)
+                self.assertEqual(cfg.env.train.total_num_envs, 8 * worlds * lanes)
+    def test_topology_rejects_inaccurate_worlds_lanes_stages_and_duplicate_pids(self):
+        ranks = [{'rank':r, 'stage_count':1, 'stages':[[{'pid':100+r*4+w,'lanes':8} for w in range(4)]]} for r in range(8)]
+        contract.validate_topology(ranks,4,8)
+        for mutate in (
+            lambda x: x[0].update(stage_count=4),
+            lambda x: x[0]['stages'][0].pop(),
+            lambda x: x[0]['stages'][0][0].update(lanes=4),
+            lambda x: x[0]['stages'][0][0].update(pid=x[1]['stages'][0][0]['pid']),
+            lambda x: x[0].update(rank=1),
+        ):
+            bad=copy.deepcopy(ranks);mutate(bad)
+            with self.assertRaises(ValueError):contract.validate_topology(bad,4,8)
+
+
+    def test_results_reject_legacy_and_accept_actual_topology(self):
+        spec = importlib.util.spec_from_file_location('matrix_controller', ROOT.parent / 'robodojo_mock_matrix.py')
+        controller = importlib.util.module_from_spec(spec); spec.loader.exec_module(controller)
+        with tempfile.TemporaryDirectory() as d:
+            path=pathlib.Path(d)
+            case={'worlds_per_gpu':2,'lanes_per_world':4}
+            ranks=[{'rank':r,'stage_count':1,'stages':[[{'pid':100+r*2+w,'lanes':4} for w in range(2)]]} for r in range(8)]
+            resident=[{'rank':r,'gpu_uuid':str(r),'stage_count':1,'start':{'stage_count':1},'verified_start':True,'verified_end':True,'cuda_parameter_bytes':1,'non_cuda_parameter_bytes':0} for r in range(8)]
+            for name,data in [('case',case),('result',{'rollout_seconds':1,'executed_steps':2,'resets':0}),('resident',{'ranks':resident}),('topology',{'schema':contract.SCHEMA,'ranks':ranks})]:
+                (path/f'{name}.json').write_text(json.dumps(data))
+            with self.assertRaises(ValueError):controller.read_run(path)
+            result=json.loads((path/'result.json').read_text());result['schema']=contract.SCHEMA
+            (path/'result.json').write_text(json.dumps(result))
+            self.assertEqual(controller.read_run(path)['executed_per_second'],2)
+
+if __name__ == '__main__': unittest.main()
