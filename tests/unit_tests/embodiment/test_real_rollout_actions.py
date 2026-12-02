@@ -187,3 +187,47 @@ def test_w1_gripper_mapping_is_opt_in_and_requires_compatible_layout(monkeypatch
         configure_w1_gripper_width(wrapped, value)
         with pytest.raises(ValueError, match="finite and positive"):
             RoboDojoEnv(wrapped.env.train, 1, 0, 1, None)
+
+
+def test_episode_telemetry_uses_terminal_final_info_before_autoreset():
+    from episode_telemetry import lane_outcomes
+
+    # Simulate two completed lanes and one continuing lane. The outer episode
+    # values deliberately represent reset state and must never win over final_info.
+    term = torch.tensor([[False, True], [False, False], [False, False]])
+    trunc = torch.tensor([[False, False], [False, True], [False, False]])
+    info = {
+        "_final_info": torch.tensor([True, True, False]),
+        "episode": {"return": torch.zeros(3)},
+        "final_info": {
+            "success": torch.tensor([True, False, False]),
+            "episode": {"success_once": torch.tensor([True, False, True]),
+                        "return": torch.tensor([3.0, -2.0, 0.5]),
+                        "episode_len": torch.tensor([94, 700, 100])},
+        },
+    }
+    indices = [7, 4, 2]
+    rows = lane_outcomes(term, trunc, info, indices, require_complete=True)
+    assert rows == [
+        {"lane": 0, "episode_index": 7, "terminated": True, "truncated": False,
+         "success": True, "success_once": True, "return": 3.0, "episode_len": 94},
+        {"lane": 1, "episode_index": 4, "terminated": False, "truncated": True,
+         "success": False, "success_once": False, "return": -2.0, "episode_len": 700},
+        {"lane": 2, "episode_index": 2, "terminated": False, "truncated": False,
+         "success": False, "success_once": True, "return": 0.5, "episode_len": 100},
+    ]
+    assert indices == [8, 5, 2]
+    info["_final_info"] = torch.tensor([False, True, False])
+    with pytest.raises(ValueError, match="final_info mask"):
+        lane_outcomes(term, trunc, info, indices)
+
+
+def test_episode_telemetry_preserves_unknown_metrics_and_can_require_them():
+    from episode_telemetry import lane_outcomes
+
+    term = torch.tensor([[False]])
+    trunc = torch.tensor([[True]])
+    row = lane_outcomes(term, trunc, {}, [0])[0]
+    assert row["success_once"] is None and row["return"] is None
+    with pytest.raises(ValueError, match="missing required metrics"):
+        lane_outcomes(term, trunc, {}, [0], require_complete=True)
