@@ -20,6 +20,14 @@ mkdir -m 700 -p "$MATRIX_OUTPUT"
 export MOCK_OUTPUT="$MATRIX_OUTPUT" ROBODOJO_SOURCE_ROOT="$MATRIX_RUNTIME_ROOT/robodojo_runtime/_source"
 export REPO_PATH="$MATRIX_RLINF_ROOT" RLINF_ROOT="$MATRIX_RLINF_ROOT" RLINF_EXT_MODULE=sft80000_ext
 adapter="$(cd "$(dirname "$0")" && pwd)"
+source "$adapter/allocator_env.sh"
+configure_sft80000_allocator
+if [[ -v SFT80000_MALLOC_ARENA_MAX ]]; then
+  [[ -f "$MATRIX_RUNTIME_ROOT/robodojo_runtime/arena_exec_audit.py" ]] || {
+    echo 'Selected runtime lacks allocator exec audit' >&2; exit 2;
+  }
+  printf 'MALLOC_ARENA_MAX=%s\n' "$MALLOC_ARENA_MAX" > "$MATRIX_OUTPUT/allocator-env.txt"
+fi
 export PYTHONPATH="$adapter"${MATRIX_TRITON_OVERLAY:+:"$MATRIX_TRITON_OVERLAY"}:"$MATRIX_RUNTIME_ROOT":"$MATRIX_RLINF_ROOT"
 export RAY_TMPDIR="${RAY_TMPDIR:-/tmp/rds-sft80000-$$}" TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/rds-sft80000-triton}"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false HYDRA_FULL_ERROR=1 PYTHONUNBUFFERED=1
