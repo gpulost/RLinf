@@ -11,22 +11,52 @@ def _input_hash(env_obs):
   a=np.ascontiguousarray(value);h.update(str(a.dtype).encode()+str(a.shape).encode());h.update(a.tobytes())
  return h.hexdigest()
 
-def _run_and_discard(policy,method,env_obs,original,kwargs):
- digest=_input_hash(env_obs);arm=os.environ['PAIR_ARM']
- torch.cuda.synchronize();start=time.monotonic()
- before=None;after=None
- if arm=='graph':
-  method_stats=getattr(policy.dm05,'native_decode_graph_stats',None)
-  if not callable(method_stats):raise RuntimeError('sampled model Graph stats unavailable')
-  before=method_stats()
- if arm in ('real','graph'):original(env_obs=env_obs,**kwargs)
- torch.cuda.synchronize();elapsed=time.monotonic()-start
- if arm=='graph':after=method_stats()
- with (Path(os.environ['MOCK_OUTPUT'])/f'pair-policy-{os.getpid()}.jsonl').open('a') as stream:
-  stream.write(json.dumps({'method':method,'input_hash':digest,'seconds':elapsed,'batch':len(env_obs['states']),'graph_before':before,'graph_after':after})+'\n')
- b=len(env_obs['states'])
- if method=='value':return torch.zeros((b,2561))
- return torch.zeros((b,50,14),dtype=torch.float32),{'prev_logprobs':torch.zeros((b,50,14)),'prev_values':torch.zeros((b,2561)),'forward_inputs':{'mock':torch.zeros((b,1))}}
+def _run_and_discard(policy, method, env_obs, original, kwargs):
+    batch = len(env_obs["states"])
+    arm = os.environ.get("PAIR_ARM")
+    if arm is not None:
+        closed_loop = os.environ.get("CLOSED_LOOP_POLICY") == "1"
+        digest = None if closed_loop else _input_hash(env_obs)
+        stats = None
+        if arm == "graph":
+            stats = getattr(policy.dm05, "native_decode_graph_stats", None)
+            if not callable(stats):
+                raise RuntimeError("sampled model Graph stats unavailable")
+        if not closed_loop:
+            torch.cuda.synchronize()
+        start = time.monotonic()
+        before = stats() if stats else None
+        result = None
+        if arm in ("real", "graph"):
+            result = original(env_obs=env_obs, **kwargs)
+        if not closed_loop:
+            torch.cuda.synchronize()
+        if closed_loop and arm != "graph":
+            raise RuntimeError("closed-loop requires the sampled Graph arm")
+        action_data = None
+        action_batch = None
+        if closed_loop and method == "action":
+            from action_provenance import action_fingerprints, batch_fingerprint
+            action_data = action_fingerprints(result[0])
+            action_batch = batch_fingerprint(result[0])
+        record = {
+            "actions": action_data, "action_batch_sha256": action_batch, "method": method, "batch": batch, "input_hash": digest,
+            "seconds": time.monotonic() - start, "graph_before": before,
+            "graph_after": stats() if stats else None,
+        }
+        path = Path(os.environ["MOCK_OUTPUT"]) / f"pair-policy-{os.getpid()}.jsonl"
+        with path.open("a") as stream:
+            stream.write(json.dumps(record) + "\n")
+        if closed_loop:
+            return result
+    values = torch.zeros((batch, 2561))
+    if method == "value":
+        return values
+    actions = torch.zeros((batch, 50, 14), dtype=torch.float32)
+    return actions, {
+        "prev_logprobs": torch.zeros_like(actions), "prev_values": values,
+        "forward_inputs": {"mock": torch.zeros((batch, 1))},
+    }
 
 def register():
  if os.environ.get('PAIR_ARM')=='graph' and os.environ.get('GROUP_NAME')=='RolloutGroup':
@@ -79,9 +109,15 @@ def register():
  if getattr(RoboDojoEnv,'_mock_metrics_installed',False):return
  orig=RoboDojoEnv.chunk_step
  def timed(self,actions):
+  fingerprints=None; batch_hash=None
+  if os.environ.get('CLOSED_LOOP_POLICY')=='1':
+   from action_provenance import action_fingerprints, batch_fingerprint
+   fingerprints=action_fingerprints(actions)
+   batch_hash=batch_fingerprint(actions)
   t=time.monotonic();result=orig(self,actions);dt=time.monotonic()-t
   _,_,terminated,truncated,infos=result;info=infos[-1];mask=info.get('executed_mask')
   record={'seed_offset':self.seed_offset,'time':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),'pid':os.getpid(),'instance':id(self),'requested_lanes':int(actions.shape[0]),'horizon':int(actions.shape[1]),'executed':int(mask.sum().item()) if mask is not None else None,'terminated':int(terminated.any(dim=1).sum().item()),'truncated':int(truncated.any(dim=1).sum().item()),'seconds':dt}
+  if fingerprints is not None:record['actions']=fingerprints;record['action_batch_sha256']=batch_hash
   with (Path(os.environ['MOCK_OUTPUT'])/f'chunk-{os.getpid()}.jsonl').open('a') as f:f.write(json.dumps(record)+'\n')
   return result
  RoboDojoEnv.chunk_step=timed;RoboDojoEnv._mock_metrics_installed=True

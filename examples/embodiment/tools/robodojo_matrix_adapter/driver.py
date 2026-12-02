@@ -32,6 +32,13 @@ with open_dict(cfg):
  for kind in ('actor','rollout'):
   cfg[kind].model.refresh8.record_dir=''
   cfg[kind].model.refresh8.phase_trace_dir=''
+ pair_arm = os.environ.get("PAIR_ARM")
+ if os.environ.get("CLOSED_LOOP_POLICY") == "1":
+  if pair_arm != "graph":raise ValueError("closed-loop requires graph policy")
+  cfg.env.train.task_config.random = True
+  cfg.env.train.seeds_path = None
+  cfg.env.train.use_fixed_reset_state_ids = False
+  if cfg.env.train.max_steps_per_rollout_epoch != 2400 or cfg.env.train.rollout_epoch != 1 or cfg.actor.model.num_action_chunks != 50:raise ValueError("unexpected rollout schedule")
 
 cfg=validate_cfg(cfg);(p/'resolved-config.yaml').write_text(OmegaConf.to_yaml(cfg,resolve=True))
 start=time.monotonic();cluster=Cluster(cluster_cfg=cfg.cluster,distributed_log_dir=cfg.runner.per_worker_log_path);place=HybridComponentPlacement(cfg,cluster)
@@ -85,8 +92,13 @@ try:
  expected=8*48
  if len(records)!=expected or any(x['executed'] is None or x['horizon']!=50 or x['requested_lanes']!=int(os.environ['MATRIX_LANES'])*int(os.environ['MATRIX_WORLDS']) for x in records):
   raise RuntimeError(f'chunk instrumentation mismatch: {len(records)} vs {expected}')
+ if os.environ.get('CLOSED_LOOP_POLICY')=='1':
+  from action_provenance import verify_action_transport
+  policy_rows=[json.loads(line) for path in p.glob('pair-policy-*.jsonl') for line in path.read_text().splitlines()]
+  proof=verify_action_transport(policy_rows,records,expected_lanes=12288)
+  (p/'action-transport.json').write_text(json.dumps(proof,indent=2))
  executed=sum(x['executed'] for x in records);resets=sum(x['terminated']+x['truncated'] for x in records)
- (p/'result.json').write_text(json.dumps({'schema':SCHEMA,'reset_concurrency':reset_concurrency,'initialization_seconds':ready-init,'rollout_seconds':end-run,'executed_steps':executed,'resets':resets,'chunk_batches':len(records),'total_seconds':end-start,'sink_counts':counts,'env_result_ranks':len(env_results)},indent=2))
+ (p/'result.json').write_text(json.dumps({'schema':SCHEMA,'pair_arm':pair_arm,'closed_loop_policy':os.environ.get('CLOSED_LOOP_POLICY')=='1','reset_concurrency':reset_concurrency,'initialization_seconds':ready-init,'rollout_seconds':end-run,'executed_steps':executed,'resets':resets,'chunk_batches':len(records),'total_seconds':end-start,'sink_counts':counts,'env_result_ranks':len(env_results)},indent=2))
 except BaseException:
  traceback.print_exc();raise
 finally:

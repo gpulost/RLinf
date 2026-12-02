@@ -1,0 +1,55 @@
+import importlib.util
+from pathlib import Path
+import sys
+
+import pytest
+import torch
+
+ADAPTER = Path(__file__).resolve().parents[3] / 'examples/embodiment/tools/robodojo_matrix_adapter'
+sys.path.insert(0, str(ADAPTER))
+from action_provenance import action_fingerprints, batch_fingerprint, verify_action_transport
+
+spec = importlib.util.spec_from_file_location('rollout_test_mock_ext', ADAPTER / 'mock_ext.py')
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+
+
+def test_policy_action_return_is_preserved(tmp_path, monkeypatch):
+    monkeypatch.setenv('PAIR_ARM', 'graph')
+    monkeypatch.setenv('CLOSED_LOOP_POLICY', '1')
+    monkeypatch.setenv('MOCK_OUTPUT', str(tmp_path))
+    monkeypatch.setattr(torch.cuda, 'synchronize', lambda: None)
+    actions = torch.rand(2, 50, 14)
+    value = torch.rand(2, 2561)
+    expected = (actions, {'prev_values': value})
+    class Model:
+        def native_decode_graph_stats(self): return {'replays': 1}
+    class Policy:
+        dm05 = Model()
+    got = module._run_and_discard(Policy(), 'action', {'states': torch.zeros(2, 14)}, lambda **kwargs: expected, {})
+    assert got is expected and got[0] is actions
+    got_value = module._run_and_discard(Policy(), 'value', {'states': torch.zeros(2, 14)}, lambda **kwargs: value, {})
+    assert got_value is value
+
+
+def test_provenance_handles_bootstrap_and_rejects_missing_or_zero():
+    a = torch.rand(2, 50, 14)
+    b = torch.rand(1, 50, 14)
+    records = [{'method': 'action', 'actions': action_fingerprints(a), 'action_batch_sha256':batch_fingerprint(a)}, {'method': 'action', 'actions': action_fingerprints(b), 'action_batch_sha256':batch_fingerprint(b)}]
+    proof = verify_action_transport(records, [{'actions': action_fingerprints(a), 'action_batch_sha256':batch_fingerprint(a)}], expected_lanes=2, expected_batches=1)
+    assert proof['environment_action_rows'] == 2 and proof['policy_action_rows_including_bootstrap'] == 3
+    with pytest.raises(ValueError, match='without matching'):
+        verify_action_transport(records[:1], [{'actions': action_fingerprints(b), 'action_batch_sha256':batch_fingerprint(b)}], expected_lanes=1, expected_batches=1)
+    zeros = action_fingerprints(torch.zeros(1, 50, 14))
+    with pytest.raises(ValueError, match='all executed'):
+        verify_action_transport([{'method':'action','actions':zeros,'action_batch_sha256':'z'}], [{'actions':zeros,'action_batch_sha256':'z'}], expected_lanes=1, expected_batches=1)
+
+
+def test_lane_split_and_dtype_conversion_are_allowed():
+    a = torch.rand(4, 50, 14)
+    # Conversion to float64 and back to float32 preserves float32 values.
+    rows = [{'method': 'action', 'actions': action_fingerprints(a), 'action_batch_sha256': batch_fingerprint(a)}]
+    env = [{'actions':action_fingerprints(a[:2].double()), 'action_batch_sha256':batch_fingerprint(a[:2].double())},
+           {'actions':action_fingerprints(a[2:].numpy()), 'action_batch_sha256':batch_fingerprint(a[2:].numpy())}]
+    result = verify_action_transport(rows, env, expected_lanes=4, expected_batches=2)
+    assert result['environment_action_rows']==4 and result['optional_exact_batch_matches']==0
