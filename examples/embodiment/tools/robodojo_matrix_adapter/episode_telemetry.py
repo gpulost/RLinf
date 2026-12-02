@@ -42,6 +42,9 @@ def lane_outcomes(terminated, truncated, infos, episode_indices, *, require_comp
             "return": _lane_value(episode.get("return"), lane, count, float),
             "episode_len": _lane_value(episode.get("episode_len"), lane, count, int),
         }
+        for key in ("layout_id", "sim_seed"):
+            if key in source:
+                row[key] = _lane_value(source.get(key), lane, count, int)
         if require_complete and completed and any(
             row[key] is None for key in ("success_once", "return", "episode_len")
         ):

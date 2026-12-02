@@ -28,11 +28,22 @@ def run():
     validate_import_source("rlinf", rlinf.__file__, os.environ["MATRIX_RLINF_ROOT"])
     validate_import_source("robodojo_runtime", robodojo_runtime.__file__, os.environ["MATRIX_RUNTIME_ROOT"])
     smoke = os.environ.get("SFT80000_SMOKE") == "1"
+    smoke_lanes = int(os.environ.get("SFT80000_SMOKE_LANES", "2"))
+    smoke_decisions = int(os.environ.get("SFT80000_SMOKE_DECISIONS", "2"))
     lanes_per_world = int(os.environ.get("SFT80000_LANES_PER_WORLD", "16"))
     reset_value = os.environ.get("SFT80000_RESET_CONCURRENCY")
     reset_concurrency = int(reset_value) if reset_value else None
+    task_name = os.environ.get("SFT80000_TASK", "put_bottles_into_dustbin")
+    layout_seed = int(os.environ["SFT80000_LAYOUT_RNG_SEED"]) if task_name == "general_pickup" else None
+    if task_name == "general_pickup":
+        if "SFT80000_POLICY_SEED" not in os.environ:
+            raise ValueError("general_pickup requires SFT80000_POLICY_SEED")
+        from general_pickup_workload import describe_workload
+        describe_workload(os.environ["ROBODOJO_ASSETS_ROOT"], layout_seed=layout_seed,
+                          policy_seed=int(os.environ["SFT80000_POLICY_SEED"]),
+                          output=output / "workload.json")
     cfg = OmegaConf.load(os.environ["MATRIX_CONFIG_PATH"])
-    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke, lanes_per_world=lanes_per_world, reset_concurrency=reset_concurrency))
+    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke, lanes_per_world=lanes_per_world, reset_concurrency=reset_concurrency, task_name=task_name, layout_rng_seed=layout_seed, smoke_lanes=smoke_lanes, smoke_decisions=smoke_decisions))
     (output / "resolved-config.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
     cluster = Cluster(cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path)
     placement = HybridComponentPlacement(cfg, cluster)
@@ -60,10 +71,13 @@ def run():
         if smoke:
             if (len(topology) != 1 or topology[0]["rank"] != 0 or topology[0]["stage_count"] != 1
                     or len(topology[0]["stages"]) != 1 or len(topology[0]["stages"][0]) != 1
-                    or topology[0]["stages"][0][0]["lanes"] != 2):
+                    or topology[0]["stages"][0][0]["lanes"] != smoke_lanes):
                 raise RuntimeError(f"wrong smoke topology: {topology}")
         else:
             validate_topology(topology, 2, lanes_per_world)
+        if task_name == "general_pickup":
+            from general_pickup_workload import validate_native_worlds
+            validate_native_worlds(topology)
         (output / "topology.json").write_text(json.dumps(topology, indent=2))
         ready = time.monotonic()
         env.set_global_step(0).wait(); rollout.set_global_step(0).wait()
@@ -101,14 +115,14 @@ def run():
         (output / "residency.json").write_text(json.dumps({"start": residents, "end": after}, indent=2))
         rows = [json.loads(line) for path in output.glob("chunk-*.jsonl") for line in path.read_text().splitlines()]
         policy_rows = [json.loads(line) for path in output.glob("sft-policy-*.jsonl") for line in path.read_text().splitlines()]
-        batches, lanes = (2, 2) if smoke else (384, 2 * lanes_per_world)
+        batches, lanes = (smoke_decisions, smoke_lanes) if smoke else (384, 2 * lanes_per_world)
         if len(rows) != batches or any(row["requested_lanes"] != lanes or row["horizon"] != 50 for row in rows):
             raise RuntimeError("rollout did not complete the configured policy batches")
         proof = verify_action_transport(policy_rows, rows, expected_lanes=batches * lanes, expected_batches=batches)
         policy_files = list(output.glob("sft-policy-*.jsonl"))
         chunk_files = list(output.glob("chunk-*.jsonl"))
         if len(policy_files) != expected_ranks or len(chunk_files) != expected_ranks or any(
-            len(path.read_text().splitlines()) != (2 if smoke else 48) for path in policy_files + chunk_files
+            len(path.read_text().splitlines()) != (smoke_decisions if smoke else 48) for path in policy_files + chunk_files
         ):
             raise RuntimeError("expected 48 action batches on each policy and environment rank")
         graph_by_process = {}
@@ -127,8 +141,10 @@ def run():
                    "executed_steps": sum(row["executed"] for row in rows),
                    "completed_episodes": len(completed),
                    "successful_episodes": sum(bool(x["success_once"]) for x in completed),
+                   "task_name": task_name, "layout_rng_seed": layout_seed,
+                   "policy_seed_base": int(os.environ["SFT80000_POLICY_SEED"]) if "SFT80000_POLICY_SEED" in os.environ else None,
                    "worlds_per_gpu": 1 if smoke else 2,
-                   "lanes_per_world": 2 if smoke else lanes_per_world,
+                   "lanes_per_world": smoke_lanes if smoke else lanes_per_world,
                    "nominal_inference_batch_size": int(os.environ.get("SFT80000_BATCH_SIZE", "4")),
                    "velocity_graph_enabled": os.environ.get("SFT80000_VELOCITY_GRAPH") == "1",
                    "action_transport": proof, "graph_by_process": graph_by_process,
