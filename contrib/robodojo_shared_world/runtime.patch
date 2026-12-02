@@ -2732,10 +2732,10 @@ index 0000000..41b4e36
 +        raise RuntimeError(f"MDL binding mismatch for {prim_path}: expected {material_path}")
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..32746cf
+index 0000000..a6d30d1
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
-@@ -0,0 +1,680 @@
+@@ -0,0 +1,694 @@
 +"""One Isaac scene with independent RoboDojo episode boundaries."""
 +
 +from copy import deepcopy
@@ -3033,7 +3033,7 @@ index 0000000..32746cf
 +                )
 +
 +
-+def _publish_reset_transforms(env):
++def _publish_reset_transforms(env, lanes):
 +    """Make restored body poses visible to mounted cameras without a physics tick."""
 +    sim = env.sim.sim
 +    if env.use_fabric:
@@ -3043,20 +3043,36 @@ index 0000000..32746cf
 +        # the renderer read the articulated poses from USD.
 +        sim.physics_sim_view.update_articulations_kinematic()
 +        env.physics_interface.update_transformations(False, True)
++        # The articulation update leaves a restored bottle's USD xform at
++        # the parking location. Publish the active rigid bodies for this reset.
++        _publish_selected_rigid_to_usd(env, lanes)
 +
 +
 +def _publish_selected_rigid_to_usd(env, lanes):
 +    """Publish selected PhysX poses without changing their velocities or ticking physics."""
 +    from isaacsim.core.prims import XFormPrim
++    from omni.physx import get_physx_simulation_interface
 +
++    restored = []
 +    for lane in lanes:
 +        for body in _active_rigid_bodies(env.scene_manager, lane).values():
 +            view = body._rigid_prim_view
 +            position, orientation = view.get_world_poses()
++            position, orientation = position.clone(), orientation.clone()
 +            linear = body.get_linear_velocity().clone()
 +            angular = body.get_angular_velocity().clone()
 +            XFormPrim.set_world_poses(view, positions=position, orientations=orientation, usd=True)
 +            # USD pose authoring can clear PhysX velocities, even with no tick.
++            body.set_linear_velocity(linear)
++            body.set_angular_velocity(angular)
++            restored.append((body, position, orientation, linear, angular))
++
++    if restored:
++        # Drain USD edits now. Otherwise a later PhysX update can overwrite
++        # a pose or velocity written after reset returned.
++        get_physx_simulation_interface().flush_changes()
++        for body, position, orientation, linear, angular in restored:
++            body.set_world_pose(position=position[0], orientation=orientation[0])
 +            body.set_linear_velocity(linear)
 +            body.set_angular_velocity(angular)
 +
@@ -3316,9 +3332,7 @@ index 0000000..32746cf
 +            env.success[lane] = True
 +            env.end_flag[lane] = False
 +            env.take_action_cnt[lane] = 0
-+        _publish_reset_transforms(env)
-+        if self._per_camera and not env.use_fabric:
-+            _publish_selected_rigid_to_usd(env, lanes)
++        _publish_reset_transforms(env, lanes)
 +        for lane, (state, _) in zip(lanes, states, strict=True):
 +            _verify_state(env, lane, state)
 +        env.robot_manager.control_manager.reset_selected(lanes)
@@ -5670,10 +5684,10 @@ index 0000000..f775af3
 +            assert table.IsCollisionEnabled(group.GetPath(), other.GetPath()) == (lane == other_lane)
 diff --git a/tests/test_shared_world.py b/tests/test_shared_world.py
 new file mode 100644
-index 0000000..c8c700b
+index 0000000..3f304d8
 --- /dev/null
 +++ b/tests/test_shared_world.py
-@@ -0,0 +1,800 @@
+@@ -0,0 +1,817 @@
 +import multiprocessing
 +import random
 +import sys
@@ -5923,7 +5937,7 @@ index 0000000..c8c700b
 +
 +
 +@pytest.mark.parametrize("use_fabric", [False, True])
-+def test_reset_publishes_current_articulation_transforms_without_stepping(use_fabric):
++def test_reset_publishes_current_transforms_without_stepping(use_fabric, monkeypatch):
 +    events = []
 +    sim = SimpleNamespace(
 +        forward=lambda: events.append("fabric"),
@@ -5934,8 +5948,10 @@ index 0000000..c8c700b
 +        sim=SimpleNamespace(sim=sim),
 +        physics_interface=SimpleNamespace(update_transformations=lambda *args: events.append(("usd", args))),
 +    )
-+    shared_world._publish_reset_transforms(env)
-+    assert events == (["fabric"] if use_fabric else ["kinematics", ("usd", (False, True))])
++    monkeypatch.setattr(shared_world, "_publish_selected_rigid_to_usd",
++                        lambda env, lanes: events.append(("rigid", lanes)))
++    shared_world._publish_reset_transforms(env, [3, 1])
++    assert events == (["fabric"] if use_fabric else ["kinematics", ("usd", (False, True)), ("rigid", [3, 1])])
 +
 +
 +def test_shared_frames_latch_independent_rewards_done_and_terminal_observation(monkeypatch):
@@ -6384,6 +6400,10 @@ index 0000000..c8c700b
 +        def clone(self):
 +            return Value(self.value)
 +
++        def __getitem__(self, index):
++            assert index == 0
++            return self.value
++
 +    class Body:
 +        def __init__(self, name):
 +            self.name = name
@@ -6391,7 +6411,10 @@ index 0000000..c8c700b
 +            self._rigid_prim_view = self
 +
 +        def get_world_poses(self):
-+            return "position", "orientation"
++            return Value("position"), Value("orientation")
++
++        def set_world_pose(self, *, position, orientation):
++            calls.append(("restore", self.name, position, orientation))
 +
 +        def get_linear_velocity(self):
 +            return self.linear
@@ -6411,7 +6434,7 @@ index 0000000..c8c700b
 +    class XFormPrim:
 +        @staticmethod
 +        def set_world_poses(view, *, positions, orientations, usd):
-+            calls.append((view.name, positions, orientations, usd))
++            calls.append((view.name, positions[0], orientations[0], usd))
 +            view.linear.value = view.angular.value = 0
 +
 +    isaacsim = ModuleType("isaacsim")
@@ -6421,9 +6444,17 @@ index 0000000..c8c700b
 +    for name, module in (("isaacsim", isaacsim), ("isaacsim.core", isaacsim.core),
 +                         ("isaacsim.core.prims", isaacsim.core.prims)):
 +        monkeypatch.setitem(sys.modules, name, module)
++    def flush():
++        calls.append("flush")
++        selected.linear, selected.angular = Value(-1), Value(-1)
++
++    physx = ModuleType("omni.physx")
++    physx.get_physx_simulation_interface = lambda: SimpleNamespace(flush_changes=flush)
++    monkeypatch.setitem(sys.modules, "omni.physx", physx)
 +    monkeypatch.setattr(shared_world, "_active_rigid_bodies", lambda scene, lane: {"body": [peer, selected][lane]})
 +    shared_world._publish_selected_rigid_to_usd(SimpleNamespace(scene_manager=None), [1])
-+    assert calls == [("selected", "position", "orientation", True)]
++    assert calls == [("selected", "position", "orientation", True), "flush",
++                     ("restore", "selected", "position", "orientation")]
 +    assert (selected.linear.value, selected.angular.value) == (3, 4)
 +    assert (peer.linear.value, peer.angular.value) == (3, 4)
 +
