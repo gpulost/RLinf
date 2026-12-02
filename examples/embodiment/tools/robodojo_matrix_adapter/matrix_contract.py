@@ -104,6 +104,15 @@ def validate_camera_settings(ranks, extra_reads):
                     raise ValueError(f"rank {rank['rank']}: unexpected World settings: {world}")
 
 
+def validate_stateonly_candidate(ranks):
+    """Check the World-reported candidate mode and default allocator."""
+    for rank in ranks:
+        for stage in rank['stages']:
+            for world in stage:
+                if world.get('candidate_state_only') is not True or world.get('malloc_arena_max', '') is not None:
+                    raise ValueError(f"rank {rank['rank']}: unexpected candidate or allocator: {world}")
+
+
 def configure_workload(cfg, worlds, lanes, reset_concurrency=None):
     if worlds not in (1, 2, 4) or lanes not in (4, 8, 16):
         raise ValueError('unsupported matrix dimensions')
