@@ -93,6 +93,17 @@ def validate_topology(ranks, worlds, lanes):
         raise ValueError('world process identities must be unique across ranks')
 
 
+def validate_camera_settings(ranks, extra_reads):
+    """Audit the settings reported by every actual Isaac World process."""
+    if type(extra_reads) is not int or not 0 <= extra_reads <= 8:
+        raise ValueError('invalid required camera extra reads')
+    for rank in ranks:
+        for stage in rank['stages']:
+            for world in stage:
+                if world.get('capture_extra_reads') != extra_reads or world.get('prestart_candidate') is not False:
+                    raise ValueError(f"rank {rank['rank']}: unexpected World settings: {world}")
+
+
 def configure_workload(cfg, worlds, lanes, reset_concurrency=None):
     if worlds not in (1, 2, 4) or lanes not in (4, 8, 16):
         raise ValueError('unsupported matrix dimensions')
