@@ -53,3 +53,9 @@ def test_lane_split_and_dtype_conversion_are_allowed():
            {'actions':action_fingerprints(a[2:].numpy()), 'action_batch_sha256':batch_fingerprint(a[2:].numpy())}]
     result = verify_action_transport(rows, env, expected_lanes=4, expected_batches=2)
     assert result['environment_action_rows']==4 and result['optional_exact_batch_matches']==0
+
+
+def test_bfloat16_actions_are_hashable_and_preserved():
+    a = torch.rand(2, 50, 14).bfloat16()
+    assert action_fingerprints(a) == action_fingerprints(a.float().numpy())
+    assert batch_fingerprint(a) == batch_fingerprint(a.float())
