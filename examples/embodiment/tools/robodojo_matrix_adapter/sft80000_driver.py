@@ -111,8 +111,8 @@ def run():
         if os.environ.get("SFT80000_VELOCITY_GRAPH") == "1":
             for path in policy_files:
                 final = json.loads(path.read_text().splitlines()[-1]).get("graph_stats")
-                if not isinstance(final, dict) or final.get("replays", 0) <= 0:
-                    raise RuntimeError(f"requested graph did not replay: {path}")
+                if not isinstance(final, dict) or final.get("replays", 0) <= 0 or final.get("fallbacks") != 0:
+                    raise RuntimeError(f"requested graph did not replay without fallback: {path}")
         completed = [lane for row in rows for lane in row["lanes"] if lane["terminated"] or lane["truncated"]]
         summary = {"initialization_seconds_including_env_reset": ready - started,
                    "rollout_seconds": elapsed, "policy_decisions": len(rows) * lanes,
