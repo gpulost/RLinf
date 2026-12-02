@@ -162,15 +162,22 @@ def test_native_pool_audit_checks_every_world_and_lane():
     import pytest
     from matrix_contract import validate_native_instance_pool
     lane = {'bodies': 181, 'instances': 181, 'colliders': 181, 'enabled_colliders': 181,
-            'owned_colliders': 181, 'active_layout_bodies': 9, 'collision_group_members': 200}
+            'owned_colliders': 181, 'physics_rigid_views': 181, 'physics_shapes': 181,
+            'physx_simulated_bodies': 9, 'active_layout_bodies': 9, 'collision_group_members': 200}
     audit = {'layout_count': 55, 'catalog_variants': 181, 'unique_prototypes': 181,
-             'collision_matrix_verified': True, 'per_lane': [{'lane': n, **lane} for n in range(16)]}
+             'collision_matrix_verified': True, 'per_lane': [{'lane': n, **lane} for n in range(16)],
+             'physics_scene_path': '/World/physicsScene',
+             'physx_scene': {'nb_dynamic_rigids': 144, 'nb_active_dynamic_rigids': 144,
+                             'nb_static_rigids': 16, 'nb_convex_shapes': 181,
+                             'nb_trimesh_shapes': 0, 'nb_discrete_contact_pairs_total': 0,
+                             'nb_discrete_contact_pairs_with_contacts': 0}}
     ranks = [{'rank': n, 'stages': [[{'pool_audit': copy.deepcopy(audit)},
                                      {'pool_audit': copy.deepcopy(audit)}]]} for n in range(8)]
     validate_native_instance_pool(ranks, 16)
     for field, value in [('bodies', 180), ('instances', 0), ('colliders', 180),
                          ('enabled_colliders', 180), ('owned_colliders', 180),
-                         ('active_layout_bodies', 12), ('collision_group_members', 180), ('lane', 0)]:
+                         ('active_layout_bodies', 12), ('collision_group_members', 180), ('lane', 0),
+                         ('physics_rigid_views', 180), ('physics_shapes', 180), ('physx_simulated_bodies', 8)]:
         broken = copy.deepcopy(ranks)
         broken[-1]['stages'][0][-1]['pool_audit']['per_lane'][-1][field] = value
         with pytest.raises(ValueError):

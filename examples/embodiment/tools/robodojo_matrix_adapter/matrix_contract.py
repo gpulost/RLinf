@@ -125,7 +125,8 @@ def validate_pooled_geometry(ranks, expected):
 def validate_native_instance_pool(ranks, lanes):
     """Require the frozen cold-start USD/physics pool audit on each World."""
     exact = {'layout_count': 55, 'catalog_variants': 181, 'unique_prototypes': 181}
-    fields = ('bodies', 'instances', 'colliders', 'enabled_colliders', 'owned_colliders')
+    fields = ('bodies', 'instances', 'colliders', 'enabled_colliders', 'owned_colliders',
+              'physics_rigid_views')
     for rank in ranks:
         for stage in rank['stages']:
             for world in stage:
@@ -136,6 +137,16 @@ def validate_native_instance_pool(ranks, lanes):
                     raise ValueError(f"rank {rank['rank']}: unexpected native pool inventory")
                 if audit.get('collision_matrix_verified') is not True:
                     raise ValueError(f"rank {rank['rank']}: collision isolation is unverified")
+                scene, scene_path = audit.get('physx_scene'), audit.get('physics_scene_path')
+                scene_fields = ('nb_dynamic_rigids', 'nb_active_dynamic_rigids', 'nb_static_rigids',
+                                'nb_convex_shapes', 'nb_trimesh_shapes', 'nb_discrete_contact_pairs_total',
+                                'nb_discrete_contact_pairs_with_contacts')
+                if (not isinstance(scene_path, str) or not scene_path.startswith('/')
+                        or not isinstance(scene, dict)
+                        or any(type(scene.get(key)) is not int or scene[key] < 0 for key in scene_fields)
+                        or scene['nb_dynamic_rigids'] < 1
+                        or scene['nb_convex_shapes'] + scene['nb_trimesh_shapes'] < 1):
+                    raise ValueError(f"rank {rank['rank']}: missing live PhysX scene statistics")
                 per_lane = audit.get('per_lane')
                 if not isinstance(per_lane, list) or len(per_lane) != lanes:
                     raise ValueError(f"rank {rank['rank']}: incomplete lane pool audit")
@@ -150,6 +161,10 @@ def validate_native_instance_pool(ranks, lanes):
                         raise ValueError(f"rank {rank['rank']}: invalid active layout inventory")
                     if type(members) is not int or members < 181:
                         raise ValueError(f"rank {rank['rank']}: invalid collision group inventory")
+                    if (type(item.get('physics_shapes')) is not int or item['physics_shapes'] < 181
+                            or type(item.get('physx_simulated_bodies')) is not int
+                            or item['physx_simulated_bodies'] != active):
+                        raise ValueError(f"rank {rank['rank']}: invalid live PhysX body or shape inventory")
 
 
 def validate_gripper_snapshot(ranks):
