@@ -34,6 +34,10 @@ class TestOneStageMatrix(unittest.TestCase):
             with self.assertRaises(ValueError):contract.validate_topology(bad,4,8)
 
 
+    def test_import_sources_fail_closed(self):
+        contract.validate_import_source('runtime','/tmp/source/pkg/__init__.py','/tmp/source')
+        with self.assertRaises(RuntimeError):contract.validate_import_source('runtime','/tmp/other/pkg.py','/tmp/source')
+        with self.assertRaises(RuntimeError):contract.validate_import_source('runtime',None,'/tmp/source')
     def test_results_reject_legacy_and_accept_actual_topology(self):
         spec = importlib.util.spec_from_file_location('matrix_controller', ROOT.parent / 'robodojo_mock_matrix.py')
         controller = importlib.util.module_from_spec(spec); spec.loader.exec_module(controller)

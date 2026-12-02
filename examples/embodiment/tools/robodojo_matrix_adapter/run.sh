@@ -6,13 +6,18 @@ export MATRIX_RUNTIME_ROOT="${MATRIX_RUNTIME_ROOT:?set MATRIX_RUNTIME_ROOT to th
 export ROBODOJO_SOURCE_ROOT="$MATRIX_RUNTIME_ROOT/robodojo_runtime/_source"
 export ROBODOJO_ASSETS_ROOT=/dexmal-jingxinghui-data/operations/robodojo-shared-world-20261201/assets
 export REPO_PATH="${MATRIX_RLINF_ROOT:?set MATRIX_RLINF_ROOT to the tested RLinf checkout}"
-for repo in "$REPO_PATH" "$MATRIX_RUNTIME_ROOT"; do
-  test -d "$repo" || { echo "Missing source root: $repo" >&2; exit 2; }
-  printf 'source=%s commit=%s\n' "$repo" "$(git -C "$repo" rev-parse HEAD)"
-  git -C "$repo" status --short
- done
 export RLINF_ROOT="$REPO_PATH" RLINF_EXT_MODULE=mock_ext ABLATION_ENV=robodojo ABLATION_COT=on
 export MOCK_OUTPUT="$MATRIX_OUTPUT"
+for repo in "$REPO_PATH" "$MATRIX_RUNTIME_ROOT"; do
+  test -d "$repo" || { echo "Missing source root: $repo" >&2; exit 2; }
+  if ! commit=$(git -C "$repo" rev-parse --verify 'HEAD^{commit}'); then
+    echo "Cannot verify git HEAD: $repo" >&2; exit 2
+  fi
+  if ! status=$(git -C "$repo" status --short); then
+    echo "Cannot inspect git status: $repo" >&2; exit 2
+  fi
+  printf 'source=%s commit=%s\nstatus:\n%s\n' "$repo" "$commit" "$status" >> "$MOCK_OUTPUT/sources.txt"
+done
 export MOCK_ADAPTER_DIR="$(cd "$(dirname "$0")" && pwd)"
 export PYTHONPATH="$MOCK_ADAPTER_DIR":/tmp/robodojo-triton-recovery-20261202/overlay:"$MATRIX_RUNTIME_ROOT":"$REPO_PATH":/dexmal-jingxinghui-data/dexmalsim/analysis/robodojo-shared-world-20261201/dexbotic-open:/dexmal-jingxinghui-data/dexmalsim/analysis/robodojo-shared-world-20261201/rlinf/examples/embodiment/dm05_rl50/runtime
 export RAY_TMPDIR="/tmp/rds-matrix-${MATRIX_WORLDS}-${MATRIX_LANES}-$$" TRITON_CACHE_DIR=/tmp/rds-mock-v18-triton OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false HYDRA_FULL_ERROR=1 PYTHONUNBUFFERED=1
