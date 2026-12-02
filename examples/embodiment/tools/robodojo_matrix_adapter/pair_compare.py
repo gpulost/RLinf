@@ -8,8 +8,8 @@ import sys
 def read(p): return json.loads(p.read_text())
 
 
-def validate(root):
-    arms={name:root/name for name in ('mock','real')}
+def validate(root, baseline=None, candidate=None):
+    arms={'mock':Path(baseline) if baseline else root/'mock', 'real':Path(candidate) if candidate else root/'real'}
     results={name:read(path/'result.json') for name,path in arms.items()}
     ranks={name:{x['rank']:x['pid'] for x in read(path/'resident.json')['ranks']} for name,path in arms.items()}
     gpus={name:{x['rank']:x['gpu_uuid'] for x in read(path/'resident.json')['ranks']} for name,path in arms.items()}
@@ -37,4 +37,6 @@ def validate(root):
 
 
 if __name__=='__main__':
-    print(json.dumps(validate(Path(sys.argv[1])),indent=2))
+    if len(sys.argv)==3: result=validate(Path('.'),sys.argv[1],sys.argv[2])
+    else: result=validate(Path(sys.argv[1]))
+    print(json.dumps(result,indent=2))
