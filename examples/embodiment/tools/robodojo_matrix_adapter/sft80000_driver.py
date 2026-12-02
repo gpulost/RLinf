@@ -31,6 +31,7 @@ def run():
     smoke_lanes = int(os.environ.get("SFT80000_SMOKE_LANES", "2"))
     smoke_decisions = int(os.environ.get("SFT80000_SMOKE_DECISIONS", "2"))
     smoke_worlds = int(os.environ.get("SFT80000_SMOKE_WORLDS", "1"))
+    smoke_gpu = int(os.environ.get("SFT80000_SMOKE_GPU", "0"))
     lanes_per_world = int(os.environ.get("SFT80000_LANES_PER_WORLD", "16"))
     reset_value = os.environ.get("SFT80000_RESET_CONCURRENCY")
     reset_concurrency = int(reset_value) if reset_value else None
@@ -44,7 +45,7 @@ def run():
                           policy_seed=int(os.environ["SFT80000_POLICY_SEED"]),
                           output=output / "workload.json")
     cfg = OmegaConf.load(os.environ["MATRIX_CONFIG_PATH"])
-    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke, lanes_per_world=lanes_per_world, reset_concurrency=reset_concurrency, task_name=task_name, layout_rng_seed=layout_seed, smoke_lanes=smoke_lanes, smoke_decisions=smoke_decisions, smoke_worlds=smoke_worlds))
+    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke, lanes_per_world=lanes_per_world, reset_concurrency=reset_concurrency, task_name=task_name, layout_rng_seed=layout_seed, smoke_lanes=smoke_lanes, smoke_decisions=smoke_decisions, smoke_worlds=smoke_worlds, smoke_gpu=smoke_gpu))
     (output / "resolved-config.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
     cluster = Cluster(cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path)
     placement = HybridComponentPlacement(cfg, cluster)
@@ -80,6 +81,20 @@ def run():
             handle = env.init_worker()
             run_staggered_init(output, handle, 8, guard,
                                rank_timeout_s=int(os.environ.get("SFT80000_RANK_INIT_TIMEOUT_S", "3600")))
+        elif smoke:
+            # Check the policy actor's physical device before starting Isaac.
+            rollout.init_worker().wait()
+            probe = rollout.sft_resident().wait()
+            expected_uuid = subprocess.check_output(
+                ["nvidia-smi", "-i", str(smoke_gpu), "--query-gpu=uuid",
+                 "--format=csv,noheader,nounits"], text=True).strip()
+            gpu_apps = subprocess.check_output(
+                ["nvidia-smi", "--query-compute-apps=pid,gpu_uuid",
+                 "--format=csv,noheader,nounits"], text=True)
+            mapping = parse_gpu_map(gpu_apps)
+            if len(probe) != 1 or mapping.get(probe[0]["pid"], set()) != {expected_uuid}:
+                raise RuntimeError(f"smoke policy did not bind to requested GPU {smoke_gpu}: {mapping}")
+            env.init_worker().wait()
         else:
             a, b = rollout.init_worker(), env.init_worker()
             a.wait(); b.wait()

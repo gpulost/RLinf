@@ -27,7 +27,10 @@ export NCCL_MIN_NCHANNELS=1 NCCL_ALGO=Ring NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=1
 unset RAY_ADDRESS CUDA_LAUNCH_BLOCKING ROBODOJO_CANDIDATE_CAMERA_DIAGNOSTICS
 if [[ "${SFT80000_SMOKE:-0}" == 1 ]]; then
   : "${SFT80000_SMOKE_GPU:?explicit GPU index required for smoke}"
-  export CUDA_VISIBLE_DEVICES="$SFT80000_SMOKE_GPU"
+  [[ "$SFT80000_SMOKE_GPU" =~ ^[0-9]+$ ]] || { echo 'Smoke GPU must be a physical GPU index' >&2; exit 2; }
+  # RLinf component placement uses physical indices. A parent CUDA mask here
+  # would be overridden by actor isolation and silently select the wrong GPU.
+  unset CUDA_VISIBLE_DEVICES
 else
   unset CUDA_VISIBLE_DEVICES
 fi

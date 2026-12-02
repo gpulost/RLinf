@@ -57,3 +57,8 @@ has a separate budget of eight times the rank deadline plus 300 seconds, so
 later ranks are not timed out while earlier ranks initialize. It also checks memory during
 rollout. Initialization time includes serial rank setup; rollout timing starts
 after all environments are ready. Use the same guard for both comparisons.
+
+Smoke runs interpret `SFT80000_SMOKE_GPU` as a physical `nvidia-smi` GPU
+index. RLinf places both policy and environment there without a parent CUDA
+mask; the policy UUID is checked before Isaac starts and the environment UUID
+is checked against the policy UUID at completion.

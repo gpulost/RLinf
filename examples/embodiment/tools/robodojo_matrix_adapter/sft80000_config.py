@@ -4,7 +4,7 @@ from omegaconf import open_dict
 from matrix_contract import configure_assets_root, configure_workload
 from output_isolation import isolate_outputs
 
-def configure(cfg, checkpoint, output, assets, *, smoke=False, lanes_per_world=16, reset_concurrency=None, task_name="put_bottles_into_dustbin", layout_rng_seed=None, smoke_lanes=2, smoke_decisions=2, smoke_worlds=1):
+def configure(cfg, checkpoint, output, assets, *, smoke=False, lanes_per_world=16, reset_concurrency=None, task_name="put_bottles_into_dustbin", layout_rng_seed=None, smoke_lanes=2, smoke_decisions=2, smoke_worlds=1, smoke_gpu=0):
     output = Path(output)
     with open_dict(cfg):
         configure_assets_root(cfg, assets)
@@ -19,8 +19,10 @@ def configure(cfg, checkpoint, output, assets, *, smoke=False, lanes_per_world=1
                 if reset_concurrency < 1:
                     raise ValueError("reset concurrency must be positive")
                 cfg.env.train.task_config.shared_world_reset_concurrency = reset_concurrency
-            cfg.cluster.component_placement.actor = "0"
-            cfg.cluster.component_placement["env,rollout"] = "0"
+            if type(smoke_gpu) is not int or smoke_gpu < 0:
+                raise ValueError("smoke GPU must be a nonnegative physical index")
+            cfg.cluster.component_placement.actor = str(smoke_gpu)
+            cfg.cluster.component_placement["env,rollout"] = str(smoke_gpu)
         else:
             if lanes_per_world not in (8, 16):
                 raise ValueError("production lanes per world must be 8 or 16")

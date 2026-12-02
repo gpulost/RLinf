@@ -97,6 +97,11 @@ def test_config_uses_native_and_does_not_collect_ppo_data(tmp_path):
     assert smoke.env.train.max_steps_per_rollout_epoch == 100
     assert smoke.cluster.component_placement.actor == "0"
     assert smoke.cluster.component_placement["env,rollout"] == "0"
+    gpu1 = configure(out, "/tmp/ckpt", tmp_path, "/tmp/assets", smoke=True, smoke_gpu=1)
+    assert gpu1.cluster.component_placement.actor == "1"
+    assert gpu1.cluster.component_placement["env,rollout"] == "1"
+    with pytest.raises(ValueError, match="physical index"):
+        configure(out, "/tmp/ckpt", tmp_path, "/tmp/assets", smoke=True, smoke_gpu=-1)
     four = configure(out, "/tmp/ckpt", tmp_path, "/tmp/assets", smoke=True, smoke_lanes=4, smoke_decisions=5)
     assert four.env.train.max_steps_per_rollout_epoch == 250
     assert four.env.train.total_num_envs == 4
