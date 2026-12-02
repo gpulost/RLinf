@@ -1,5 +1,6 @@
 """Configure the checkpoint-80000 rollout contract without loading a model."""
 from pathlib import Path
+import os
 from omegaconf import open_dict
 from matrix_contract import configure_assets_root, configure_workload
 from output_isolation import isolate_outputs
@@ -37,6 +38,10 @@ def configure(cfg, checkpoint, output, assets, *, smoke=False, lanes_per_world=1
             raise ValueError("unsupported rollout task")
         train.task_config.task_name = task_name
         train.task_config.random = True
+        cache_dir = os.environ.get("SFT80000_UJITSO_CACHE_DIR")
+        if cache_dir is not None:
+            from ujitso_cache import add_cache_args
+            train.task_config.kit_args = add_cache_args(train.task_config.get("kit_args", ""), cache_dir)
         if task_name == "general_pickup":
             if train.task_config.get("env_cfg_type") not in (None, "arx_x5"):
                 raise ValueError("general_pickup rollout requires arx_x5")

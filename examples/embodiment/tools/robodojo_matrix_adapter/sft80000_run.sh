@@ -28,6 +28,14 @@ if [[ -v SFT80000_MALLOC_ARENA_MAX ]]; then
   }
   printf 'MALLOC_ARENA_MAX=%s\n' "$MALLOC_ARENA_MAX" > "$MATRIX_OUTPUT/allocator-env.txt"
 fi
+if [[ -v SFT80000_UJITSO_CACHE_DIR ]]; then
+  [[ -f "$MATRIX_RUNTIME_ROOT/robodojo_runtime/physx_cache_audit.py" ]] || {
+    echo 'Selected runtime lacks PhysX cache audit' >&2; exit 2;
+  }
+  export ROBODOJO_EXPECT_UJITSO_CACHE_DIR="$SFT80000_UJITSO_CACHE_DIR"
+  export ROBODOJO_PHYSX_CACHE_AUDIT_DIR="$MATRIX_OUTPUT/physx-cache-settings"
+  mkdir -m 700 "$ROBODOJO_PHYSX_CACHE_AUDIT_DIR"
+fi
 export PYTHONPATH="$adapter"${MATRIX_TRITON_OVERLAY:+:"$MATRIX_TRITON_OVERLAY"}:"$MATRIX_RUNTIME_ROOT":"$MATRIX_RLINF_ROOT"
 export RAY_TMPDIR="${RAY_TMPDIR:-/tmp/rds-sft80000-$$}" TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/rds-sft80000-triton}"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false HYDRA_FULL_ERROR=1 PYTHONUNBUFFERED=1
