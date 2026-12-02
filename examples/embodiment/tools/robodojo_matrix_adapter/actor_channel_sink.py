@@ -1,3 +1,5 @@
+# Copyright 2026 The RLinf Authors.
+
 """Drain rollout outputs until the producer has stopped and the driver closes the sink."""
 
 import threading

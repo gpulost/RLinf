@@ -1,3 +1,5 @@
+# Copyright 2026 The RLinf Authors.
+
 """Preserve driver exit diagnostics before its private Ray session is discarded."""
 
 from datetime import datetime, timedelta, timezone
