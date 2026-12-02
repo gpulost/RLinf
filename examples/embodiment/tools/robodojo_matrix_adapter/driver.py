@@ -18,7 +18,8 @@ from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
 p=Path(os.environ['MOCK_OUTPUT']);cfg=OmegaConf.load('/dexmal-jingxinghui-data/operations/robodojo-shared-world-20261201/candidate-config-shared-v18.yaml')
 with open_dict(cfg):
- configure_workload(cfg,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']))
+ reset_concurrency=int(os.environ['MATRIX_RESET_CONCURRENCY']) if os.environ.get('MATRIX_RESET_CONCURRENCY') else None
+ configure_workload(cfg,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']),reset_concurrency)
  if cfg.env.train.total_num_envs != int(os.environ['MATRIX_TOTAL_ENVS']):raise ValueError('total environment count disagrees with matrix case')
  cfg=isolate_outputs(cfg,p)
 cfg=validate_cfg(cfg);(p/'resolved-config.yaml').write_text(OmegaConf.to_yaml(cfg,resolve=True))
@@ -61,7 +62,7 @@ try:
  if len(records)!=expected or any(x['executed'] is None or x['horizon']!=50 or x['requested_lanes']!=int(os.environ['MATRIX_LANES'])*int(os.environ['MATRIX_WORLDS']) for x in records):
   raise RuntimeError(f'chunk instrumentation mismatch: {len(records)} vs {expected}')
  executed=sum(x['executed'] for x in records);resets=sum(x['terminated']+x['truncated'] for x in records)
- (p/'result.json').write_text(json.dumps({'schema':SCHEMA,'initialization_seconds':ready-init,'rollout_seconds':end-run,'executed_steps':executed,'resets':resets,'chunk_batches':len(records),'total_seconds':end-start,'sink_counts':counts,'env_result_ranks':len(env_results)},indent=2))
+ (p/'result.json').write_text(json.dumps({'schema':SCHEMA,'reset_concurrency':reset_concurrency,'initialization_seconds':ready-init,'rollout_seconds':end-run,'executed_steps':executed,'resets':resets,'chunk_batches':len(records),'total_seconds':end-start,'sink_counts':counts,'env_result_ranks':len(env_results)},indent=2))
 except BaseException:
  traceback.print_exc();raise
 finally:

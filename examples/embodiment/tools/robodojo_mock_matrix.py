@@ -100,7 +100,7 @@ def read_run(directory):
             raise ValueError(f'{directory}: residency check failed for rank {rank["rank"]}')
     if result['rollout_seconds'] <= 0 or result['executed_steps'] < 0:
         raise ValueError(f'{directory}: invalid timing or executed steps')
-    return dict(case, seconds=result['rollout_seconds'],
+    return dict(case, reset_concurrency=result.get('reset_concurrency'), seconds=result['rollout_seconds'],
                 executed=result['executed_steps'],
                 executed_per_second=result['executed_steps']/result['rollout_seconds'],
                 resets=result['resets'])
@@ -120,7 +120,10 @@ def summary(args):
                 print(f'Ignoring incomplete {path}: {error}', file=sys.stderr)
         if not runs:
             continue
-        rows.append(dict(case=case['name'], repeats=len(runs), envs=case['total_envs'],
+        modes = {r['reset_concurrency'] for r in runs}
+        if len(modes) != 1:
+            raise ValueError(f"{case['name']}: mixed reset concurrency measurements")
+        rows.append(dict(case=case['name'], reset_concurrency=next(iter(modes)), repeats=len(runs), envs=case['total_envs'],
                          median_seconds=statistics.median(r['seconds'] for r in runs),
                          median_executed_per_second=statistics.median(r['executed_per_second'] for r in runs),
                          median_resets=statistics.median(r['resets'] for r in runs)))
