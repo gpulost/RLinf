@@ -2,6 +2,7 @@
 import os
 import subprocess
 from collections import Counter
+import json
 from pathlib import Path
 
 
@@ -114,6 +115,15 @@ class RayNodeGuards:
             def sample(self, phase, rank):
                 import csv, io, json, time
                 row=self.guard.sample(phase,rank)
+                if os.environ.get('SFT80000_EXPECTED_HOST_GIB'):
+                    from host_memory import read_host_memory
+                    stats = read_host_memory(expected_total_gib=int(os.environ['SFT80000_EXPECTED_HOST_GIB']),
+                                             minimum_available_gib=96,
+                                             maximum_full_avg10=5, maximum_some_avg10=20)
+                    row['physical_host_memory'] = stats
+                    host_log = self.gpu_file.with_name(self.gpu_file.name.replace('gpu-','host-'))
+                    with host_log.open('a') as stream:
+                        stream.write(json.dumps(dict(phase=phase,rank=rank,memory=stats))+'\n')
                 output=subprocess.check_output(['nvidia-smi','--query-gpu=uuid,memory.used,memory.total',
                                                 '--format=csv,noheader,nounits'],text=True,timeout=10)
                 gpu=[[x.strip() for x in values] for values in csv.reader(io.StringIO(output)) if values]

@@ -78,3 +78,10 @@ before rollout and at completion. Trace filenames include the node rank because
 PID namespaces in separate pods may overlap. A successful job includes matching
 policy/environment action rows and 48 batches per rank, plus independent
 provider, cgroup, GPU and process-cleanup receipts for every replica.
+
+With eight single-GPU pods, set `SFT80000_EXPECTED_HOST_GIB` to the provider
+capacity per physical machine and `SFT80000_HOST_MONITOR_DIR` to the frozen
+host-memory probe. Up to four pods may share a machine. Each guard samples the
+pod cgroup and the underlying host; physical pressure or MemAvailable below
+96 GiB stops the job. Report the provider's physical host count separately
+from the eight pod and Ray node identities.

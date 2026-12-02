@@ -101,10 +101,22 @@ def test_guard_samples_node_pinned_actors_and_fails_closed(monkeypatch,tmp_path,
     strategies.NodeAffinitySchedulingStrategy=lambda node_id,soft:SimpleNamespace(node_id=node_id,soft=soft)
     monkeypatch.setitem(sys.modules,'ray',ray);monkeypatch.setitem(sys.modules,'ray.util',util)
     monkeypatch.setitem(sys.modules,'ray.util.scheduling_strategies',strategies)
+    if node_count == 8:
+        monitor = ModuleType('host_memory')
+        monitor.read_host_memory = lambda **params: {'available_bytes': 120*2**30}
+        monkeypatch.setitem(sys.modules, 'host_memory', monitor)
+        monkeypatch.setenv('SFT80000_EXPECTED_HOST_GIB','1914')
     guards=support.RayNodeGuards(tmp_path,limit_ratio=0.95)
     assert all(('pinned', f'node-{i}') in calls for i in range(node_count))
     assert len(guards.sample('rollout',7))==node_count
     assert len(list(tmp_path.glob('gpu-node-*.jsonl')))==node_count
+    if node_count == 8:
+        assert len(list(tmp_path.glob('host-node-*.jsonl'))) == 8
+        def pressure(**params):
+            raise RuntimeError('physical pressure')
+        monitor.read_host_memory = pressure
+        with pytest.raises(RuntimeError, match='physical pressure'):
+            guards.sample('rollout')
     ray.nodes=lambda:[{'Alive':True,'NodeID':'only','Resources':{'GPU':4}}]
     with pytest.raises(RuntimeError,match='live Ray nodes'):
         support.RayNodeGuards(tmp_path)

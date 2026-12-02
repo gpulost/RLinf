@@ -73,7 +73,14 @@ if [[ "${SFT80000_MULTINODE:-0}" == 1 ]]; then
     echo 'Preflight validator hash mismatch' >&2; exit 2;
   }
   validator_shape=()
-  if [[ "$SFT80000_NODE_COUNT" == 8 ]]; then validator_shape=(--expected-nodes 8); fi
+  if [[ -n "${SFT80000_EXPECTED_HOST_GIB:-}" ]]; then
+    [[ "$SFT80000_NODE_COUNT" == 8 && "$SFT80000_EXPECTED_HOST_GIB" =~ ^[1-9][0-9]*$ ]]
+    : "${SFT80000_HOST_MONITOR_DIR:?physical host monitor required}"
+    [[ -f "$SFT80000_HOST_MONITOR_DIR/host_memory.py" ]]
+    export PYTHONPATH="$PYTHONPATH:$SFT80000_HOST_MONITOR_DIR"
+    validator_shape+=(--max-pods-per-host 4 --physical-reserve-gib 96)
+  fi
+  if [[ "$SFT80000_NODE_COUNT" == 8 ]]; then validator_shape+=(--expected-nodes 8); fi
   "$MATRIX_PYTHON" "$SFT80000_PREFLIGHT_VALIDATOR" "${validator_shape[@]}" "${reports[@]}" \
     --workload-gib "$SFT80000_WORKLOAD_GIB" --guard-ratio "$SFT80000_CGROUP_MAX_RATIO" \
     --minimum-limit-gib "$SFT80000_MIN_NODE_GIB" --expected-gpu-name "$SFT80000_EXPECTED_GPU_NAME" --job-id "$SFT80000_JOB_ID" \
