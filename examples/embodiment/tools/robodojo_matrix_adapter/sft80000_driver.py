@@ -27,8 +27,9 @@ def run():
     output = Path(os.environ["MOCK_OUTPUT"])
     validate_import_source("rlinf", rlinf.__file__, os.environ["MATRIX_RLINF_ROOT"])
     validate_import_source("robodojo_runtime", robodojo_runtime.__file__, os.environ["MATRIX_RUNTIME_ROOT"])
+    smoke = os.environ.get("SFT80000_SMOKE") == "1"
     cfg = OmegaConf.load(os.environ["MATRIX_CONFIG_PATH"])
-    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"]))
+    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke))
     (output / "resolved-config.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
     cluster = Cluster(cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path)
     placement = HybridComponentPlacement(cfg, cluster)
@@ -53,7 +54,13 @@ def run():
         a.wait(); b.wait()
         residents = rollout.sft_resident().wait()
         topology = env.sft_topology().wait()
-        validate_topology(topology, 2, 16)
+        if smoke:
+            if (len(topology) != 1 or topology[0]["rank"] != 0 or topology[0]["stage_count"] != 1
+                    or len(topology[0]["stages"]) != 1 or len(topology[0]["stages"][0]) != 1
+                    or topology[0]["stages"][0][0]["lanes"] != 2):
+                raise RuntimeError(f"wrong smoke topology: {topology}")
+        else:
+            validate_topology(topology, 2, 16)
         (output / "topology.json").write_text(json.dumps(topology, indent=2))
         ready = time.monotonic()
         env.set_global_step(0).wait(); rollout.set_global_step(0).wait()
@@ -81,7 +88,8 @@ def run():
             if len(uuids) != 1:
                 raise RuntimeError("policy process does not occupy exactly one GPU")
             rank_gpu[item["rank"]] = next(iter(uuids))
-        if set(rank_gpu) != set(range(8)) or len(set(rank_gpu.values())) != 8:
+        expected_ranks = 1 if smoke else 8
+        if set(rank_gpu) != set(range(expected_ranks)) or len(set(rank_gpu.values())) != expected_ranks:
             raise RuntimeError("expected one real model per GPU")
         for rank in topology:
             for world in rank["stages"][0]:
@@ -90,13 +98,14 @@ def run():
         (output / "residency.json").write_text(json.dumps({"start": residents, "end": after}, indent=2))
         rows = [json.loads(line) for path in output.glob("chunk-*.jsonl") for line in path.read_text().splitlines()]
         policy_rows = [json.loads(line) for path in output.glob("sft-policy-*.jsonl") for line in path.read_text().splitlines()]
-        if len(rows) != 384 or any(row["requested_lanes"] != 32 or row["horizon"] != 50 for row in rows):
-            raise RuntimeError("rollout did not complete all 8 × 48 policy batches")
-        proof = verify_action_transport(policy_rows, rows, expected_lanes=12288)
+        batches, lanes = (2, 2) if smoke else (384, 32)
+        if len(rows) != batches or any(row["requested_lanes"] != lanes or row["horizon"] != 50 for row in rows):
+            raise RuntimeError("rollout did not complete the configured policy batches")
+        proof = verify_action_transport(policy_rows, rows, expected_lanes=batches * lanes, expected_batches=batches)
         policy_files = list(output.glob("sft-policy-*.jsonl"))
         chunk_files = list(output.glob("chunk-*.jsonl"))
-        if len(policy_files) != 8 or len(chunk_files) != 8 or any(
-            len(path.read_text().splitlines()) != 48 for path in policy_files + chunk_files
+        if len(policy_files) != expected_ranks or len(chunk_files) != expected_ranks or any(
+            len(path.read_text().splitlines()) != (2 if smoke else 48) for path in policy_files + chunk_files
         ):
             raise RuntimeError("expected 48 action batches on each policy and environment rank")
         if os.environ.get("SFT80000_VELOCITY_GRAPH") == "1":
@@ -106,8 +115,8 @@ def run():
                     raise RuntimeError(f"requested graph did not replay: {path}")
         completed = [lane for row in rows for lane in row["lanes"] if lane["terminated"] or lane["truncated"]]
         summary = {"initialization_seconds_including_env_reset": ready - started,
-                   "rollout_seconds": elapsed, "policy_decisions": len(rows) * 32,
-                   "maximum_action_slots": len(rows) * 32 * 50,
+                   "rollout_seconds": elapsed, "policy_decisions": len(rows) * lanes,
+                   "maximum_action_slots": len(rows) * lanes * 50,
                    "executed_steps": sum(row["executed"] for row in rows),
                    "completed_episodes": len(completed),
                    "successful_episodes": sum(bool(x["success_once"]) for x in completed),

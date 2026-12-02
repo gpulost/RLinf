@@ -24,7 +24,13 @@ export PYTHONPATH="$adapter"${MATRIX_TRITON_OVERLAY:+:"$MATRIX_TRITON_OVERLAY"}:
 export RAY_TMPDIR="${RAY_TMPDIR:-/tmp/rds-sft80000-$$}" TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/rds-sft80000-triton}"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false HYDRA_FULL_ERROR=1 PYTHONUNBUFFERED=1
 export NCCL_MIN_NCHANNELS=1 NCCL_ALGO=Ring NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=1 NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=lo NCCL_CUMEM_ENABLE=0
-unset CUDA_VISIBLE_DEVICES RAY_ADDRESS CUDA_LAUNCH_BLOCKING ROBODOJO_CANDIDATE_CAMERA_DIAGNOSTICS
+unset RAY_ADDRESS CUDA_LAUNCH_BLOCKING ROBODOJO_CANDIDATE_CAMERA_DIAGNOSTICS
+if [[ "${SFT80000_SMOKE:-0}" == 1 ]]; then
+  : "${SFT80000_SMOKE_GPU:?explicit GPU index required for smoke}"
+  export CUDA_VISIBLE_DEVICES="$SFT80000_SMOKE_GPU"
+else
+  unset CUDA_VISIBLE_DEVICES
+fi
 mkdir -p "$RAY_TMPDIR"
 for repo in "$MATRIX_RLINF_ROOT" "$MATRIX_RUNTIME_ROOT" "$SFT80000_MODEL_SOURCE"; do
   commit=$(git -C "$repo" rev-parse --verify 'HEAD^{commit}')
@@ -34,7 +40,15 @@ for repo in "$MATRIX_RLINF_ROOT" "$MATRIX_RUNTIME_ROOT" "$SFT80000_MODEL_SOURCE"
 done
 [[ "$(git -C "$SFT80000_MODEL_SOURCE" rev-parse HEAD)" == "$SFT80000_MODEL_SHA" ]]
 [[ "$(sha256sum "$SFT80000_WRAPPER" | cut -d ' ' -f 1)" == "$SFT80000_WRAPPER_SHA256" ]]
-bash "$adapter/idle_check.sh"
+if [[ "${SFT80000_SMOKE:-0}" == 1 ]]; then
+  uuid=$(nvidia-smi -i "$SFT80000_SMOKE_GPU" --query-gpu=uuid --format=csv,noheader,nounits)
+  processes=$(nvidia-smi --query-compute-apps=gpu_uuid --format=csv,noheader,nounits)
+  if grep -Fxq -- "$uuid" <<< "$processes"; then
+    echo "Smoke GPU $SFT80000_SMOKE_GPU already has compute processes" >&2; exit 3
+  fi
+else
+  bash "$adapter/idle_check.sh"
+fi
 nvidia-smi --query-gpu=timestamp,uuid,memory.used,utilization.gpu --format=csv -l 5 > "$MATRIX_OUTPUT/gpu-samples.csv" &
 monitor_pid=$!
 trap 'kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true' EXIT
