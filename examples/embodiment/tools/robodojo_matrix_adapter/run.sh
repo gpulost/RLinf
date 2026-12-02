@@ -19,7 +19,15 @@ for repo in "$REPO_PATH" "$MATRIX_RUNTIME_ROOT"; do
   printf 'source=%s commit=%s\nstatus:\n%s\n' "$repo" "$commit" "$status" >> "$MOCK_OUTPUT/sources.txt"
 done
 export MOCK_ADAPTER_DIR="$(cd "$(dirname "$0")" && pwd)"
-export PYTHONPATH="$MOCK_ADAPTER_DIR":/tmp/robodojo-triton-recovery-20261202/overlay:"$MATRIX_RUNTIME_ROOT":"$REPO_PATH":/dexmal-jingxinghui-data/dexmalsim/analysis/robodojo-shared-world-20261201/dexbotic-open:/dexmal-jingxinghui-data/dexmalsim/analysis/robodojo-shared-world-20261201/rlinf/examples/embodiment/dm05_rl50/runtime
+if [ -n "${PAIR_ARM:-}" ]; then
+  : "${PAIR_BASE_DEXBOTIC_ROOT:?set PAIR_BASE_DEXBOTIC_ROOT for paired source provenance}"
+  : "${PAIR_ABLATION_ROOT:?set PAIR_ABLATION_ROOT for paired source provenance}"
+else
+  PAIR_BASE_DEXBOTIC_ROOT=/dexmal-jingxinghui-data/dexmalsim/analysis/robodojo-shared-world-20261201/dexbotic-open
+  PAIR_ABLATION_ROOT=/dexmal-jingxinghui-data/dexmalsim/analysis/robodojo-shared-world-20261201/rlinf/examples/embodiment/dm05_rl50/runtime
+fi
+export PAIR_BASE_DEXBOTIC_ROOT PAIR_ABLATION_ROOT
+export PYTHONPATH="$MOCK_ADAPTER_DIR":/tmp/robodojo-triton-recovery-20261202/overlay:"$MATRIX_RUNTIME_ROOT":"$REPO_PATH":"$PAIR_BASE_DEXBOTIC_ROOT":"$PAIR_ABLATION_ROOT"
 export RAY_TMPDIR="/tmp/rds-matrix-${MATRIX_WORLDS}-${MATRIX_LANES}-$$" TRITON_CACHE_DIR=/tmp/rds-mock-v18-triton OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false HYDRA_FULL_ERROR=1 PYTHONUNBUFFERED=1
 export NCCL_MIN_NCHANNELS=1 NCCL_ALGO=Ring NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=1 NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=lo NCCL_CUMEM_ENABLE=0 CUDA_LAUNCH_BLOCKING=1
 unset CUDA_VISIBLE_DEVICES RAY_ADDRESS ROBODOJO_CANDIDATE_CAMERA_DIAGNOSTICS
