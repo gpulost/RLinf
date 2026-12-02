@@ -26,6 +26,10 @@ def _run_and_discard(policy, method, env_obs, original, kwargs):
             torch.cuda.synchronize()
         start = time.monotonic()
         before = stats() if stats else None
+        def ae_stats():
+            graph = getattr(policy.dm05, "_ae_velocity_graphs", None)
+            return graph.stats() if graph is not None else None
+        ae_before = ae_stats() if closed_loop else None
         result = None
         if arm in ("real", "graph"):
             result = original(env_obs=env_obs, **kwargs)
@@ -43,6 +47,7 @@ def _run_and_discard(policy, method, env_obs, original, kwargs):
             "actions": action_data, "action_batch_sha256": action_batch, "method": method, "batch": batch, "input_hash": digest,
             "seconds": time.monotonic() - start, "graph_before": before,
             "graph_after": stats() if stats else None,
+            "ae_graph_before": ae_before, "ae_graph_after": ae_stats() if closed_loop else None,
         }
         path = Path(os.environ["MOCK_OUTPUT"]) / f"pair-policy-{os.getpid()}.jsonl"
         with path.open("a") as stream:

@@ -59,3 +59,16 @@ def test_bfloat16_actions_are_hashable_and_preserved():
     a = torch.rand(2, 50, 14).bfloat16()
     assert action_fingerprints(a) == action_fingerprints(a.float().numpy())
     assert batch_fingerprint(a) == batch_fingerprint(a.float())
+
+
+def test_closed_loop_config_enables_sampled_graphs():
+    from types import SimpleNamespace as N
+    from matrix_contract import configure_closed_loop
+    refresh=N(native_decode_cuda_graph=False,cot_token_ppo=True,text_sampling="sample")
+    train=N(task_config=N(),max_steps_per_rollout_epoch=2400,rollout_epoch=1)
+    cfg=N(env=N(train=train),actor=N(model=N(num_action_chunks=50)),rollout=N(model=N(refresh8=refresh)))
+    configure_closed_loop(cfg)
+    assert train.task_config.random and train.seeds_path is None and not train.use_fixed_reset_state_ids
+    assert cfg.rollout.model.inference_optimizations == {"enabled":True,"native_decode_graph":True,"ae_velocity_graph":True,"ae_prefix_stage_once":True,"delimiter_ids_cache":True,"blocked_index_reuse":True}
+    train.rollout_epoch=2
+    with pytest.raises(ValueError,match="schedule"):configure_closed_loop(cfg)
