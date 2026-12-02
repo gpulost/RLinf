@@ -36,3 +36,18 @@ def validate_import_source(name, source, root):
     source, root = Path(source).resolve(), Path(root).resolve()
     if not source.is_relative_to(root):
         raise RuntimeError(f'{name} import {source} is outside {root}')
+
+
+def parse_gpu_map(data):
+    import csv
+    import io
+    result = {}
+    for row in csv.reader(io.StringIO(data)):
+        if not row or all(not x.strip() for x in row):
+            continue
+        if len(row) != 2 or not row[0].strip().isdigit() or not row[1].strip():
+            raise ValueError(f'invalid GPU process row: {row!r}')
+        result.setdefault(int(row[0].strip()), set()).add(row[1].strip())
+    if any(len(uuids) != 1 for uuids in result.values()):
+        raise ValueError('a process appears on multiple GPUs')
+    return result
