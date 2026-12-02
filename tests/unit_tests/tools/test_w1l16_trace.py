@@ -2,6 +2,7 @@ import importlib.util
 import json
 import pathlib
 import random
+import subprocess
 import tempfile
 import types
 import unittest
@@ -42,6 +43,13 @@ class TraceTest(unittest.TestCase):
             replay=fake_module(); trace.install(replay,e,d)
             world=replay.SharedWorld(); world._layout_rngs=[random.Random(90),random.Random(91)]
             self.assertEqual(world.reset([0,1],[0,0]),expected)
+    def test_kit_archive_accepts_unquoted_paths(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=pathlib.Path(d); source=root/'kit_example.log'; source.write_text('evidence')
+            out=root/'out';out.mkdir();(out/'probe.log').write_text(f'Logging to file: {source}\n')
+            subprocess.run(['python3',str(ROOT/'archive_kit.py'),str(out)],check=True)
+            self.assertEqual(json.loads((out/'kit-evidence.json').read_text())[0]['status'],'copied')
+            self.assertEqual((out/'kit-evidence'/source.name).read_text(),'evidence')
     def test_input_mismatch_fails_closed(self):
         with tempfile.TemporaryDirectory() as d, tempfile.TemporaryDirectory() as e:
             captured=fake_module(); trace.install(captured,d); captured.SharedWorld().reset([0,1],[0,0])

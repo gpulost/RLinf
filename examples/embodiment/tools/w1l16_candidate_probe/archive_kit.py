@@ -8,7 +8,7 @@ import sys
 from pathlib import Path
 
 root=Path(sys.argv[1]); log=root/'probe.log'; destination=root/'kit-evidence'; destination.mkdir(exist_ok=True)
-paths=set(re.findall(r"Logging to file:\s*['\"]([^'\"]*kit_[^'\"]+\.log)['\"]",log.read_text(errors='replace')))
+paths=set(re.findall(r"Logging to file:\s*['\"]?(/[^\s'\"]*kit_[^\s'\"]+\.log)",log.read_text(errors='replace')))
 records=[]
 for item in sorted(paths):
     source=Path(item)
