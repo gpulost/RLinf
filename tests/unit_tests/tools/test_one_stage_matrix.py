@@ -92,3 +92,17 @@ def test_camera_audit_requires_each_world_and_prestart_disabled():
         altered[0]['stages'][0][1][field] = bad
         with pytest.raises(ValueError):
             validate_camera_settings(altered, 7)
+
+
+def test_candidate_audit_requires_stateonly_and_default_allocator():
+    import copy
+    import pytest
+    from matrix_contract import validate_stateonly_candidate
+    good = [{'rank': 0, 'stages': [[{'candidate_state_only': True, 'malloc_arena_max': None},
+                                    {'candidate_state_only': True, 'malloc_arena_max': None}]]}]
+    validate_stateonly_candidate(good)
+    for field, bad in [('candidate_state_only', False), ('malloc_arena_max', '2')]:
+        altered = copy.deepcopy(good)
+        altered[0]['stages'][0][1][field] = bad
+        with pytest.raises(ValueError):
+            validate_stateonly_candidate(altered)

@@ -100,6 +100,9 @@ def run():
         if required_camera_reads is not None:
             from matrix_contract import validate_camera_settings
             validate_camera_settings(topology, int(required_camera_reads))
+        if os.environ.get("SFT80000_REQUIRE_CANDIDATE_STATE_ONLY") == "1":
+            from matrix_contract import validate_stateonly_candidate
+            validate_stateonly_candidate(topology)
         (output / "topology.json").write_text(json.dumps(topology, indent=2))
         ready = time.monotonic()
         env.set_global_step(0).wait(); rollout.set_global_step(0).wait()
