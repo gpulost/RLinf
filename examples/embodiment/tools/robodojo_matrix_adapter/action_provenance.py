@@ -7,7 +7,7 @@ import torch
 
 def action_fingerprints(actions):
     if torch.is_tensor(actions):
-        actions = actions.detach().cpu().numpy()
+        actions = actions.detach().to(dtype=torch.float32, device="cpu").numpy()
     array = np.asarray(actions)
     if array.ndim != 3 or array.shape[1:] != (50, 14):
         raise ValueError(f"invalid policy action shape: {array.shape}")
@@ -20,7 +20,7 @@ def action_fingerprints(actions):
 
 def batch_fingerprint(actions):
     if torch.is_tensor(actions):
-        actions = actions.detach().cpu().numpy()
+        actions = actions.detach().to(dtype=torch.float32, device="cpu").numpy()
     array = np.ascontiguousarray(actions, dtype=np.float32)
     if array.ndim != 3 or array.shape[1:] != (50, 14) or not np.isfinite(array).all():
         raise ValueError("invalid action batch")
