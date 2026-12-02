@@ -21,6 +21,14 @@ with open_dict(cfg):
  configure_workload(cfg,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']))
  if cfg.env.train.total_num_envs != int(os.environ['MATRIX_TOTAL_ENVS']):raise ValueError('total environment count disagrees with matrix case')
  cfg=isolate_outputs(cfg,p)
+ if os.environ.get('PAIR_ARM') not in ('real','mock'):raise ValueError('PAIR_ARM must be real or mock')
+ cfg.env.train.task_config.random=False
+ cfg.env.train.seeds_path=os.environ['PAIR_SEEDS_PATH']
+ cfg.env.train.use_fixed_reset_state_ids=True
+ for kind in ('actor','rollout'):
+  cfg[kind].model.refresh8.record_dir=''
+  cfg[kind].model.refresh8.phase_trace_dir=''
+
 cfg=validate_cfg(cfg);(p/'resolved-config.yaml').write_text(OmegaConf.to_yaml(cfg,resolve=True))
 start=time.monotonic();cluster=Cluster(cluster_cfg=cfg.cluster,distributed_log_dir=cfg.runner.per_worker_log_path);place=HybridComponentPlacement(cfg,cluster)
 roll=MultiStepRolloutWorker.create_group(cfg).launch(cluster,name=cfg.rollout.group_name,placement_strategy=place.get_strategy('rollout'))

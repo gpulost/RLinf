@@ -1,10 +1,26 @@
-import os,time,json,datetime,torch
+import os,time,json,datetime,torch,hashlib,numpy as np
 from pathlib import Path
 
-def mock_predict(self,env_obs,**kwargs):
- b=len(env_obs['states']);h=50;a=14
- return torch.zeros((b,h,a),dtype=torch.float32),{'prev_logprobs':torch.zeros((b,h,a)),'prev_values':torch.zeros((b,2561)),'forward_inputs':{'mock':torch.zeros((b,1))}}
-def mock_value(self,env_obs,**kwargs):return torch.zeros((len(env_obs['states']),2561))
+def _input_hash(env_obs):
+ h=hashlib.sha256()
+ for key in ('main_images','wrist_images','states','task_descriptions'):
+  h.update(key.encode()+b'\0');value=env_obs.get(key)
+  if value is None:h.update(b'none');continue
+  if key=='task_descriptions':h.update(json.dumps(list(value),ensure_ascii=False,separators=(',',':')).encode());continue
+  if torch.is_tensor(value):value=value.detach().cpu().numpy()
+  a=np.ascontiguousarray(value);h.update(str(a.dtype).encode()+str(a.shape).encode());h.update(a.tobytes())
+ return h.hexdigest()
+
+def _run_and_discard(policy,method,env_obs,original,kwargs):
+ digest=_input_hash(env_obs);arm=os.environ['PAIR_ARM']
+ torch.cuda.synchronize();start=time.monotonic()
+ if arm=='real':original(env_obs=env_obs,**kwargs)
+ torch.cuda.synchronize();elapsed=time.monotonic()-start
+ with (Path(os.environ['MOCK_OUTPUT'])/f'pair-policy-{os.getpid()}.jsonl').open('a') as stream:
+  stream.write(json.dumps({'method':method,'input_hash':digest,'seconds':elapsed,'batch':len(env_obs['states'])})+'\n')
+ b=len(env_obs['states'])
+ if method=='value':return torch.zeros((b,2561))
+ return torch.zeros((b,50,14),dtype=torch.float32),{'prev_logprobs':torch.zeros((b,50,14)),'prev_values':torch.zeros((b,2561)),'forward_inputs':{'mock':torch.zeros((b,1))}}
 
 def register():
  from ablation_ext import register as original
@@ -14,8 +30,11 @@ def register():
  import types
  def builder(cfg,torch_dtype=None):
   policy=actual_builder(cfg,torch_dtype=torch_dtype)
-  policy.predict_action_batch=types.MethodType(mock_predict,policy)
-  policy.predict_value_batch=types.MethodType(mock_value,policy)
+  action=policy.predict_action_batch;value=policy.predict_value_batch
+  def predict(self,env_obs,**kwargs):return _run_and_discard(self,'action',env_obs,action,kwargs)
+  def bootstrap(self,env_obs,**kwargs):return _run_and_discard(self,'value',env_obs,value,kwargs)
+  policy.predict_action_batch=types.MethodType(predict,policy)
+  policy.predict_value_batch=types.MethodType(bootstrap,policy)
   return policy
  register_model('dm05_pi05',builder,category='embodied',force=True)
  from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
@@ -45,7 +64,7 @@ def register():
  def timed(self,actions):
   t=time.monotonic();result=orig(self,actions);dt=time.monotonic()-t
   _,_,terminated,truncated,infos=result;info=infos[-1];mask=info.get('executed_mask')
-  record={'time':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),'pid':os.getpid(),'instance':id(self),'requested_lanes':int(actions.shape[0]),'horizon':int(actions.shape[1]),'executed':int(mask.sum().item()) if mask is not None else None,'terminated':int(terminated.any(dim=1).sum().item()),'truncated':int(truncated.any(dim=1).sum().item()),'seconds':dt}
+  record={'seed_offset':self.seed_offset,'time':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),'pid':os.getpid(),'instance':id(self),'requested_lanes':int(actions.shape[0]),'horizon':int(actions.shape[1]),'executed':int(mask.sum().item()) if mask is not None else None,'terminated':int(terminated.any(dim=1).sum().item()),'truncated':int(truncated.any(dim=1).sum().item()),'seconds':dt}
   with (Path(os.environ['MOCK_OUTPUT'])/f'chunk-{os.getpid()}.jsonl').open('a') as f:f.write(json.dumps(record)+'\n')
   return result
  RoboDojoEnv.chunk_step=timed;RoboDojoEnv._mock_metrics_installed=True
