@@ -96,6 +96,10 @@ def run():
         if task_name == "general_pickup":
             from general_pickup_workload import validate_native_worlds
             validate_native_worlds(topology)
+        required_camera_reads = os.environ.get("SFT80000_REQUIRE_CAMERA_EXTRA_READS")
+        if required_camera_reads is not None:
+            from matrix_contract import validate_camera_settings
+            validate_camera_settings(topology, int(required_camera_reads))
         (output / "topology.json").write_text(json.dumps(topology, indent=2))
         ready = time.monotonic()
         env.set_global_step(0).wait(); rollout.set_global_step(0).wait()

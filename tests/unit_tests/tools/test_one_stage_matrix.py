@@ -79,3 +79,16 @@ class TestOneStageMatrix(unittest.TestCase):
             self.assertEqual(controller.read_run(path)['executed_per_second'],2)
 
 if __name__ == '__main__': unittest.main()
+
+
+def test_camera_audit_requires_each_world_and_prestart_disabled():
+    import pytest
+    from matrix_contract import validate_camera_settings
+    good = [{'rank': 0, 'stages': [[{'capture_extra_reads': 7, 'prestart_candidate': False},
+                                    {'capture_extra_reads': 7, 'prestart_candidate': False}]]}]
+    validate_camera_settings(good, 7)
+    for field, bad in [('capture_extra_reads', 0), ('prestart_candidate', True)]:
+        altered = __import__('copy').deepcopy(good)
+        altered[0]['stages'][0][1][field] = bad
+        with pytest.raises(ValueError):
+            validate_camera_settings(altered, 7)
