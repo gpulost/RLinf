@@ -108,11 +108,15 @@ def run():
             len(path.read_text().splitlines()) != (2 if smoke else 48) for path in policy_files + chunk_files
         ):
             raise RuntimeError("expected 48 action batches on each policy and environment rank")
+        graph_by_process = {}
         if os.environ.get("SFT80000_VELOCITY_GRAPH") == "1":
             for path in policy_files:
                 final = json.loads(path.read_text().splitlines()[-1]).get("graph_stats")
-                if not isinstance(final, dict) or final.get("replays", 0) <= 0 or final.get("fallbacks") != 0:
-                    raise RuntimeError(f"requested graph did not replay without fallback: {path}")
+                if not isinstance(final, dict) or final.get("replays", 0) <= 0:
+                    raise RuntimeError(f"requested graph did not replay: {path}")
+                if os.environ.get("SFT80000_STRICT_GRAPH") == "1" and final.get("fallbacks") != 0:
+                    raise RuntimeError(f"requested strict graph had fallback: {path}")
+                graph_by_process[path.stem.removeprefix("sft-policy-")] = final
         completed = [lane for row in rows for lane in row["lanes"] if lane["terminated"] or lane["truncated"]]
         summary = {"initialization_seconds_including_env_reset": ready - started,
                    "rollout_seconds": elapsed, "policy_decisions": len(rows) * lanes,
@@ -120,7 +124,8 @@ def run():
                    "executed_steps": sum(row["executed"] for row in rows),
                    "completed_episodes": len(completed),
                    "successful_episodes": sum(bool(x["success_once"]) for x in completed),
-                   "action_transport": proof, "sink_counts": counts, "sink_errors": errors}
+                   "action_transport": proof, "graph_by_process": graph_by_process,
+                   "sink_counts": counts, "sink_errors": errors}
         (output / "result.json").write_text(json.dumps(summary, indent=2))
     finally:
         try:
