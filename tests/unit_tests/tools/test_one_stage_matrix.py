@@ -3,6 +3,8 @@ import json
 import tempfile
 import importlib.util
 import pathlib
+import os
+import subprocess
 from types import SimpleNamespace
 import unittest
 
@@ -38,6 +40,20 @@ class TestOneStageMatrix(unittest.TestCase):
         contract.validate_import_source('runtime','/tmp/source/pkg/__init__.py','/tmp/source')
         with self.assertRaises(RuntimeError):contract.validate_import_source('runtime','/tmp/other/pkg.py','/tmp/source')
         with self.assertRaises(RuntimeError):contract.validate_import_source('runtime',None,'/tmp/source')
+    def test_gpu_idle_check_rejects_unknown_or_busy(self):
+        with tempfile.TemporaryDirectory() as d:
+            fake=pathlib.Path(d)/'nvidia-smi'
+            env=dict(os.environ,PATH=d+os.pathsep+os.environ['PATH'])
+            def check(script):
+                fake.write_text('#!/bin/sh\n'+script);fake.chmod(0o755)
+                return subprocess.run(['bash',str(ROOT/'idle_check.sh')],env=env,capture_output=True).returncode
+            self.assertEqual(check('exit 42\n'),2)
+            self.assertEqual(check('case "$*" in *query-gpu*) seq 0 7;; *) exit 42;; esac\n'),2)
+            self.assertEqual(check('case "$*" in *query-gpu*) seq 0 7;; *) echo "123, GPU-abc, 99 MiB";; esac\n'),3)
+            self.assertEqual(check('case "$*" in *query-gpu*) seq 0 7;; *) :;; esac\n'),0)
+            self.assertEqual(check('case "$*" in *query-gpu*) seq 0 6;; *) :;; esac\n'),2)
+            fake_timeout=pathlib.Path(d)/'timeout'; fake_timeout.write_text('#!/bin/sh\nexit 124\n');fake_timeout.chmod(0o755)
+            self.assertEqual(check('exit 0\n'),2)
     def test_results_reject_legacy_and_accept_actual_topology(self):
         spec = importlib.util.spec_from_file_location('matrix_controller', ROOT.parent / 'robodojo_mock_matrix.py')
         controller = importlib.util.module_from_spec(spec); spec.loader.exec_module(controller)
