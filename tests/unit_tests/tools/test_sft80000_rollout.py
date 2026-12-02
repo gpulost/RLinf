@@ -101,6 +101,11 @@ def test_config_uses_native_and_does_not_collect_ppo_data(tmp_path):
     assert four.env.train.max_steps_per_rollout_epoch == 250
     assert four.env.train.total_num_envs == 4
     assert four.env.train.task_config.shared_world_lanes_per_world == 4
+    full_probe = configure(out, "/tmp/ckpt", tmp_path, "/tmp/assets", smoke=True,
+                           smoke_lanes=16, smoke_worlds=2, smoke_decisions=5, reset_concurrency=1)
+    assert full_probe.env.train.total_num_envs == 32
+    assert full_probe.env.train.task_config.shared_world_reset_concurrency == 1
+    assert full_probe.env.train.task_config.shared_world_lanes_per_world == 16
 
 
 def test_general_pickup_horizon_and_layout_rng_are_explicit(tmp_path):
