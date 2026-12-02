@@ -61,6 +61,9 @@ def write_for_policy(policy, cfg):
     cls = type(policy)
     report = collect(sys.modules, role=role, expected_dexbotic_root=root,
                      policy_class=f'{cls.__module__}.{cls.__qualname__}')
+    ablation = Path(report['modules']['ablation_ext']['path']).resolve()
+    if not ablation.is_relative_to(Path(os.environ['PAIR_ABLATION_ROOT']).resolve()):
+        raise RuntimeError(f'ablation source is outside pinned root: {ablation}')
     report['checkpoint'] = checkpoint_inventory(cfg.model_path)
     path = Path(os.environ['MOCK_OUTPUT']) / f'pair-provenance-{os.getpid()}.json'
     temporary = path.with_suffix('.tmp')
