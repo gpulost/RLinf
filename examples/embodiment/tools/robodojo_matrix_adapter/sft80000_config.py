@@ -4,7 +4,7 @@ from omegaconf import open_dict
 from matrix_contract import configure_assets_root, configure_workload
 from output_isolation import isolate_outputs
 
-def configure(cfg, checkpoint, output, assets, *, smoke=False):
+def configure(cfg, checkpoint, output, assets, *, smoke=False, lanes_per_world=16):
     output = Path(output)
     with open_dict(cfg):
         configure_assets_root(cfg, assets)
@@ -16,7 +16,9 @@ def configure(cfg, checkpoint, output, assets, *, smoke=False):
             cfg.cluster.component_placement.actor = "0"
             cfg.cluster.component_placement["env,rollout"] = "0"
         else:
-            configure_workload(cfg, 2, 16)
+            if lanes_per_world not in (8, 16):
+                raise ValueError("production lanes per world must be 8 or 16")
+            configure_workload(cfg, 2, lanes_per_world)
         isolate_outputs(cfg, output)
         train = cfg.env.train
         train.state_action_order = "native"

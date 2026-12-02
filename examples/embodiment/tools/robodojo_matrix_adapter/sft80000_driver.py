@@ -28,8 +28,9 @@ def run():
     validate_import_source("rlinf", rlinf.__file__, os.environ["MATRIX_RLINF_ROOT"])
     validate_import_source("robodojo_runtime", robodojo_runtime.__file__, os.environ["MATRIX_RUNTIME_ROOT"])
     smoke = os.environ.get("SFT80000_SMOKE") == "1"
+    lanes_per_world = int(os.environ.get("SFT80000_LANES_PER_WORLD", "16"))
     cfg = OmegaConf.load(os.environ["MATRIX_CONFIG_PATH"])
-    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke))
+    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke, lanes_per_world=lanes_per_world))
     (output / "resolved-config.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
     cluster = Cluster(cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path)
     placement = HybridComponentPlacement(cfg, cluster)
@@ -60,7 +61,7 @@ def run():
                     or topology[0]["stages"][0][0]["lanes"] != 2):
                 raise RuntimeError(f"wrong smoke topology: {topology}")
         else:
-            validate_topology(topology, 2, 16)
+            validate_topology(topology, 2, lanes_per_world)
         (output / "topology.json").write_text(json.dumps(topology, indent=2))
         ready = time.monotonic()
         env.set_global_step(0).wait(); rollout.set_global_step(0).wait()
@@ -98,7 +99,7 @@ def run():
         (output / "residency.json").write_text(json.dumps({"start": residents, "end": after}, indent=2))
         rows = [json.loads(line) for path in output.glob("chunk-*.jsonl") for line in path.read_text().splitlines()]
         policy_rows = [json.loads(line) for path in output.glob("sft-policy-*.jsonl") for line in path.read_text().splitlines()]
-        batches, lanes = (2, 2) if smoke else (384, 32)
+        batches, lanes = (2, 2) if smoke else (384, 2 * lanes_per_world)
         if len(rows) != batches or any(row["requested_lanes"] != lanes or row["horizon"] != 50 for row in rows):
             raise RuntimeError("rollout did not complete the configured policy batches")
         proof = verify_action_transport(policy_rows, rows, expected_lanes=batches * lanes, expected_batches=batches)
@@ -124,6 +125,10 @@ def run():
                    "executed_steps": sum(row["executed"] for row in rows),
                    "completed_episodes": len(completed),
                    "successful_episodes": sum(bool(x["success_once"]) for x in completed),
+                   "worlds_per_gpu": 1 if smoke else 2,
+                   "lanes_per_world": 2 if smoke else lanes_per_world,
+                   "nominal_inference_batch_size": int(os.environ.get("SFT80000_BATCH_SIZE", "4")),
+                   "velocity_graph_enabled": os.environ.get("SFT80000_VELOCITY_GRAPH") == "1",
                    "action_transport": proof, "graph_by_process": graph_by_process,
                    "sink_counts": counts, "sink_errors": errors}
         (output / "result.json").write_text(json.dumps(summary, indent=2))
