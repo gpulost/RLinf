@@ -11,8 +11,9 @@ def configure(cfg, checkpoint, output, assets, *, smoke=False, lanes_per_world=1
         configure_assets_root(cfg, assets)
         if multinode:
             if smoke or lanes_per_world != 16 or task_name != "general_pickup":
-                raise ValueError("two-node mode requires full general_pickup, 16 lanes and no smoke")
-            cfg.cluster.num_nodes = 2
+                raise ValueError("multi-node mode requires full general_pickup, 16 lanes and no smoke")
+            from multinode_support import node_count
+            cfg.cluster.num_nodes = node_count()
         if smoke:
             maximum = 48 if allow_full_probe else 6
             if smoke_worlds not in (1, 2) or smoke_lanes not in (2, 4, 8, 16) or smoke_decisions not in range(1, maximum + 1):

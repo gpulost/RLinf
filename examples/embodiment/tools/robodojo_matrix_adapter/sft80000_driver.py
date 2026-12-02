@@ -39,9 +39,9 @@ def run():
     reports = []
     if multinode:
         if os.environ.get("SFT80000_STAGGER_INIT") != "1":
-            raise ValueError("two-node mode requires both node memory guards")
-        reports = [json.loads(Path(os.environ[key]).read_text())
-                   for key in ("SFT80000_NODE0_REPORT", "SFT80000_NODE1_REPORT")]
+            raise ValueError("multi-node mode requires per-node memory guards")
+        from multinode_support import report_paths
+        reports = [json.loads(path.read_text()) for path in report_paths()]
         roots = {"rlinf": os.environ["MATRIX_RLINF_ROOT"], "runtime": os.environ["MATRIX_RUNTIME_ROOT"],
                  "model": os.environ["SFT80000_MODEL_SOURCE"]}
         commits = {key: subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()

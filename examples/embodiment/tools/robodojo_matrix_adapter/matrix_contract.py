@@ -80,13 +80,16 @@ def validate_topology(ranks, worlds, lanes, *, multinode=False):
         raise ValueError('expected exactly eight distinct environment ranks')
     pids = []
     nodes = []
+    if multinode:
+        from multinode_support import node_count
+        expected_nodes = node_count()
     for rank in ranks:
         if rank['stage_count'] != 1 or len(rank['stages']) != 1:
             raise ValueError(f"rank {rank['rank']}: expected exactly one stage")
         stage = rank['stages'][0]
         node = rank.get('node_rank') if multinode else None
-        if multinode and node not in (0, 1):
-            raise ValueError('two-node topology requires node ranks 0 or 1')
+        if multinode and (type(node) is not int or node not in range(expected_nodes)):
+            raise ValueError('node rank outside the configured cluster')
         nodes.append(node)
         if len(stage) != worlds:
             raise ValueError(f"rank {rank['rank']}: wrong actual world count")
@@ -96,8 +99,8 @@ def validate_topology(ranks, worlds, lanes, *, multinode=False):
             pids.append((node, world['pid']))
     if len(set(pids)) != len(pids):
         raise ValueError('world process identities must be unique within a node')
-    if multinode and (nodes.count(0) != 4 or nodes.count(1) != 4):
-        raise ValueError('two-node topology requires four ranks on each node')
+    if multinode and any(nodes.count(n) != 8 // expected_nodes for n in range(expected_nodes)):
+        raise ValueError('each node must have the configured rank count')
 
 
 def configure_workload(cfg, worlds, lanes, reset_concurrency=None):

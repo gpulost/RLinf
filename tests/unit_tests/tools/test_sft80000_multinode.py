@@ -66,12 +66,15 @@ def test_two_node_config_preserves_rollout_and_rejects_smoke(tmp_path):
     assert out.cluster.num_nodes==2 and out.env.train.total_num_envs==256
     assert out.env.train.task_config.shared_world_lanes_per_world==16
     assert out.env.train.max_steps_per_rollout_epoch==2400 and out.actor.model.num_action_chunks==50
-    with pytest.raises(ValueError,match='two-node mode requires'):
+    with pytest.raises(ValueError,match='multi-node mode requires'):
         configure(cfg,'/tmp/ckpt',tmp_path,'/tmp/assets',multinode=True,smoke=True,
                   task_name='general_pickup',layout_rng_seed=123)
 
 
-def test_guard_samples_both_node_pinned_actors_and_fails_closed(monkeypatch,tmp_path):
+@pytest.mark.parametrize('node_count', [2, 8])
+def test_guard_samples_node_pinned_actors_and_fails_closed(monkeypatch,tmp_path,node_count):
+    monkeypatch.setenv('SFT80000_NODE_COUNT', str(node_count))
+    gpus_per_node = 8 // node_count
     import staggered_init
     calls=[]
     class Guard:
@@ -79,7 +82,7 @@ def test_guard_samples_both_node_pinned_actors_and_fails_closed(monkeypatch,tmp_
         def sample(self,phase,rank):calls.append((self.file,phase,rank));return {'current_bytes':1}
     monkeypatch.setattr(staggered_init,'CgroupGuard',Guard)
     monkeypatch.setattr(support.subprocess,'check_output',lambda *a,**k:
-                        '\n'.join(f'GPU-{i}, 20, 96000' for i in range(4)))
+                        '\n'.join(f'GPU-{i}, 20, 96000' for i in range(gpus_per_node)))
     class Method:
         def __init__(self,func):self.remote=func
     class Actor:
@@ -90,8 +93,8 @@ def test_guard_samples_both_node_pinned_actors_and_fails_closed(monkeypatch,tmp_
             calls.append(('pinned',scheduling_strategy.node_id));return self
         def remote(self,*args):return Actor(self.cls(*args))
     ray=ModuleType('ray')
-    ray.nodes=lambda:[{'Alive':True,'NodeID':'node-a','Resources':{'GPU':4}},
-                      {'Alive':True,'NodeID':'node-b','Resources':{'GPU':4}}]
+    ray.nodes=lambda:[{'Alive':True, 'NodeID':f'node-{i}', 'Resources':{'GPU':gpus_per_node}}
+                      for i in range(node_count)]
     ray.remote=lambda **kw:lambda cls:RemoteClass(cls)
     ray.get=lambda values,timeout=None:values
     util=ModuleType('ray.util');strategies=ModuleType('ray.util.scheduling_strategies')
@@ -99,11 +102,11 @@ def test_guard_samples_both_node_pinned_actors_and_fails_closed(monkeypatch,tmp_
     monkeypatch.setitem(sys.modules,'ray',ray);monkeypatch.setitem(sys.modules,'ray.util',util)
     monkeypatch.setitem(sys.modules,'ray.util.scheduling_strategies',strategies)
     guards=support.RayNodeGuards(tmp_path,limit_ratio=0.95)
-    assert ('pinned','node-a') in calls and ('pinned','node-b') in calls
-    assert len(guards.sample('rollout',7))==2
-    assert len(list(tmp_path.glob('gpu-node-*.jsonl')))==2
+    assert all(('pinned', f'node-{i}') in calls for i in range(node_count))
+    assert len(guards.sample('rollout',7))==node_count
+    assert len(list(tmp_path.glob('gpu-node-*.jsonl')))==node_count
     ray.nodes=lambda:[{'Alive':True,'NodeID':'only','Resources':{'GPU':4}}]
-    with pytest.raises(RuntimeError,match='two live Ray nodes'):
+    with pytest.raises(RuntimeError,match='live Ray nodes'):
         support.RayNodeGuards(tmp_path)
 
 
@@ -121,3 +124,25 @@ def test_check_each_native_world_before_rollout():
         with pytest.raises(RuntimeError, match='rank 7'):
             support.validate_world_settings(topology)
         world[key] = old
+
+def test_eight_nodes_have_independent_pid_namespaces_and_one_gpu_each(monkeypatch):
+    monkeypatch.setenv('SFT80000_NODE_COUNT', '8')
+    residents, topology, _ = fixture()
+    reports = []
+    for rank, (policy, env) in enumerate(zip(residents, topology)):
+        policy['node_rank'] = env['node_rank'] = rank
+        policy['pid'] = 100
+        gpu = policy['gpu_uuids'][0]
+        for offset, world in enumerate(env['stages'][0], 101):
+            world['pid'] = offset
+        env['local_gpu_by_pid'] = {'101': [gpu], '102': [gpu]}
+        reports.append({'rank': rank, 'gpus': [{'uuid': gpu}]})
+    validate_topology(topology, 2, 16, multinode=True)
+    assert len(support.validate_gpu_bindings(residents, topology)) == 8
+    support.validate_report_gpus(residents, reports)
+    topology[7]['node_rank'] = 6
+    with pytest.raises(ValueError):
+        validate_topology(topology, 2, 16, multinode=True)
+    monkeypatch.setenv('SFT80000_NODE_COUNT', '3')
+    with pytest.raises(ValueError, match='2 or 8'):
+        support.node_count()

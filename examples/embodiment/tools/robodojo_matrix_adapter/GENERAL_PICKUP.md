@@ -59,21 +59,22 @@ rollout. Initialization time includes serial rank setup; rollout timing starts
 after all environments are ready. Use the same guard for both comparisons.
 
 
-## Two-node W2L16 deployment
+## Multi-node W2L16 deployment
 
 The experimental `SFT80000_MULTINODE=1` path uses a dedicated, already-started
-two-node Ray cluster with four registered GPUs per node. The externally managed
-Ray processes on **both** nodes need the same model, source, output and allocator
+Ray cluster. Set `SFT80000_NODE_COUNT=8` for eight nodes with one GPU each,
+or leave it at the default of two nodes with four GPUs each. The Ray processes
+on every node need the same model, source, output and allocator
 environment before startup. Set `RLINF_NODE_RANK` separately on each node,
 `RAY_ADDRESS` to the head's explicit IPv4 address and port, and
-`RLINF_COMM_NET_DEVICES` to the non-loopback interface on each replica. GPU
-and CPU rank counts and preflight reports are verified again by actual workers.
+`RLINF_COMM_NET_DEVICES` to the non-loopback interface on each replica. The launcher reads the per-node JSON paths from `SFT80000_NODE0_REPORT` through
+`SFT80000_NODE{N-1}_REPORT`. Workers verify their actual GPU IDs and ranks.
 
 Run with eager B4, `SFT80000_STAGGER_INIT=1`, the measured per-node guard
 ratio, and a fresh private output path. Each World reports its actual settings
 for eight camera reads, candidate state-only mode, disabled prestart and arena
 limit 2. The driver checks physical GPU UUID and node-local PID bindings
 before rollout and at completion. Trace filenames include the node rank because
-PID namespaces on the two pods may overlap. A successful job includes matching
+PID namespaces in separate pods may overlap. A successful job includes matching
 policy/environment action rows and 48 batches per rank, plus independent
-provider, cgroup, GPU and process-cleanup receipts for both replicas.
+provider, cgroup, GPU and process-cleanup receipts for every replica.

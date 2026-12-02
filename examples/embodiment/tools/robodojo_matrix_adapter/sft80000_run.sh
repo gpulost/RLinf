@@ -33,45 +33,56 @@ if [[ -v SFT80000_UJITSO_CACHE_DIR ]]; then
     echo 'Selected runtime lacks PhysX cache audit' >&2; exit 2;
   }
   export ROBODOJO_EXPECT_UJITSO_CACHE_DIR="$SFT80000_UJITSO_CACHE_DIR"
-  export ROBODOJO_PHYSX_CACHE_AUDIT_DIR="$MATRIX_OUTPUT/physx-cache-settings"
-  mkdir -m 700 "$ROBODOJO_PHYSX_CACHE_AUDIT_DIR"
+  if [[ "${SFT80000_MULTINODE:-0}" == 1 && -n "${ROBODOJO_PHYSX_CACHE_AUDIT_DIR:-}" ]]; then
+    [[ -d "$ROBODOJO_PHYSX_CACHE_AUDIT_DIR" ]]
+  else
+    export ROBODOJO_PHYSX_CACHE_AUDIT_DIR="$MATRIX_OUTPUT/physx-cache-settings"
+    mkdir -m 700 "$ROBODOJO_PHYSX_CACHE_AUDIT_DIR"
+  fi
 fi
 export PYTHONPATH="$adapter"${MATRIX_TRITON_OVERLAY:+:"$MATRIX_TRITON_OVERLAY"}:"$MATRIX_RUNTIME_ROOT":"$MATRIX_RLINF_ROOT"
 export RAY_TMPDIR="${RAY_TMPDIR:-/tmp/rds-sft80000-$$}" TRITON_CACHE_DIR="${TRITON_CACHE_DIR:-/tmp/rds-sft80000-triton}"
 export OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false HYDRA_FULL_ERROR=1 PYTHONUNBUFFERED=1
 export NCCL_MIN_NCHANNELS=1 NCCL_ALGO=Ring NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=1 NCCL_IB_DISABLE=1 NCCL_CUMEM_ENABLE=0
 if [[ "${SFT80000_MULTINODE:-0}" == 1 ]]; then
-  : "${RAY_ADDRESS:?two-node mode requires an existing Ray cluster}"
-  : "${RLINF_COMM_NET_DEVICES:?two-node mode requires an inter-node interface}"
-  : "${SFT80000_NODE0_REPORT:?two-node mode requires node-0 preflight evidence}"
-  : "${SFT80000_NODE1_REPORT:?two-node mode requires node-1 preflight evidence}"
-  : "${SFT80000_PREFLIGHT_VALIDATOR:?two-node mode requires the audited preflight validator}"
+  : "${RAY_ADDRESS:?multi-node mode requires an existing Ray cluster}"
+  : "${RLINF_COMM_NET_DEVICES:?multi-node mode requires an inter-node interface}"
+  export SFT80000_NODE_COUNT="${SFT80000_NODE_COUNT:-2}"
+  [[ "$SFT80000_NODE_COUNT" == 2 || "$SFT80000_NODE_COUNT" == 8 ]]
+  reports=()
+  for ((rank=0;rank<SFT80000_NODE_COUNT;rank++)); do
+    key="SFT80000_NODE${rank}_REPORT"
+    reports+=("${!key:?missing node preflight report}")
+  done
+  : "${SFT80000_PREFLIGHT_VALIDATOR:?multi-node mode requires the audited preflight validator}"
   : "${SFT80000_PREFLIGHT_VALIDATOR_SHA256:?preflight validator hash required}"
   : "${SFT80000_MIN_NODE_GIB:?explicit node memory budget required}"
-  : "${SFT80000_WORKLOAD_GIB:?explicit four-rank memory budget required}"
+  : "${SFT80000_WORKLOAD_GIB:?explicit per-node workload budget required}"
   : "${SFT80000_CGROUP_MAX_RATIO:?explicit cgroup guard ratio required}"
   : "${SFT80000_EXPECTED_GPU_NAME:?explicit GPU model required}"
   : "${SFT80000_JOB_ID:?current provider job ID required}"
   [[ "$RLINF_COMM_NET_DEVICES" =~ ^[A-Za-z0-9_.-]+$ && "$RLINF_COMM_NET_DEVICES" != lo ]] || {
-    echo 'Two-node mode requires one non-loopback network interface' >&2; exit 2;
+    echo 'Multi-node mode requires one non-loopback network interface' >&2; exit 2;
   }
-  [[ "${SFT80000_STAGGER_INIT:-0}" == 1 ]] || { echo 'Two-node mode requires both node memory guards' >&2; exit 2; }
-  [[ "${SFT80000_SMOKE:-0}" == 0 ]] || { echo 'Two-node mode is not a single-GPU smoke' >&2; exit 2; }
+  [[ "${SFT80000_STAGGER_INIT:-0}" == 1 ]] || { echo 'Multi-node mode requires per-node memory guards' >&2; exit 2; }
+  [[ "${SFT80000_SMOKE:-0}" == 0 ]] || { echo 'Multi-node mode is not a single-GPU smoke' >&2; exit 2; }
   [[ "$SFT80000_VELOCITY_GRAPH" == 0 && "$SFT80000_BATCH_SIZE" == 4 ]] || {
-    echo 'Two-node experiment requires eager B4 inference' >&2; exit 2;
+    echo 'Multi-node experiment requires eager B4 inference' >&2; exit 2;
   }
   [[ "$(sha256sum "$SFT80000_PREFLIGHT_VALIDATOR" | cut -d ' ' -f 1)" == "$SFT80000_PREFLIGHT_VALIDATOR_SHA256" ]] || {
     echo 'Preflight validator hash mismatch' >&2; exit 2;
   }
-  "$MATRIX_PYTHON" "$SFT80000_PREFLIGHT_VALIDATOR" "$SFT80000_NODE0_REPORT" "$SFT80000_NODE1_REPORT" \
+  validator_shape=()
+  if [[ "$SFT80000_NODE_COUNT" == 8 ]]; then validator_shape=(--expected-nodes 8); fi
+  "$MATRIX_PYTHON" "$SFT80000_PREFLIGHT_VALIDATOR" "${validator_shape[@]}" "${reports[@]}" \
     --workload-gib "$SFT80000_WORKLOAD_GIB" --guard-ratio "$SFT80000_CGROUP_MAX_RATIO" \
     --minimum-limit-gib "$SFT80000_MIN_NODE_GIB" --expected-gpu-name "$SFT80000_EXPECTED_GPU_NAME" --job-id "$SFT80000_JOB_ID" \
     > "$MATRIX_OUTPUT/multinode-preflight.json"
-  "$MATRIX_PYTHON" - "$SFT80000_NODE0_REPORT" "$SFT80000_NODE1_REPORT" "$RAY_ADDRESS" "$RLINF_COMM_NET_DEVICES" <<'PYNETWORK'
+  "$MATRIX_PYTHON" - "${reports[@]}" "$RAY_ADDRESS" "$RLINF_COMM_NET_DEVICES" <<'PYNETWORK'
 import json,sys
-for path in sys.argv[1:3]:
+for path in sys.argv[1:-2]:
     report=json.load(open(path,encoding='utf-8'))
-    if f"{report['head_address']}:{report['head_port']}" != sys.argv[3] or report['comm_device'] != sys.argv[4]:
+    if f"{report['head_address']}:{report['head_port']}" != sys.argv[-2] or report['comm_device'] != sys.argv[-1]:
         raise RuntimeError('Ray address or network interface differs from current node preflight')
 PYNETWORK
   export NCCL_SOCKET_IFNAME="$RLINF_COMM_NET_DEVICES"
@@ -105,12 +116,12 @@ if [[ "${SFT80000_SMOKE:-0}" == 1 ]]; then
 else
   if [[ "${SFT80000_MULTINODE:-0}" == 1 ]]; then
     indices=$(timeout 10s nvidia-smi --query-gpu=index --format=csv,noheader,nounits)
-    [[ "$(printf '%s\n' "$indices" | sort -n | tr -d ' \r')" == "$(printf '0\n1\n2\n3')" ]] || {
-      echo 'Two-node head requires exactly four local GPUs' >&2; exit 2;
+    [[ "$(printf '%s\n' "$indices" | sort -n | tr -d ' \r')" == "$(seq 0 $((8 / SFT80000_NODE_COUNT - 1)))" ]] || {
+      echo 'Head GPU count differs from configured topology' >&2; exit 2;
     }
     processes=$(timeout 10s nvidia-smi --query-compute-apps=pid --format=csv,noheader,nounits)
     [[ -z "$(printf '%s' "$processes" | tr -d '[:space:]')" ]] || {
-      echo 'Two-node head has existing GPU compute processes' >&2; exit 3;
+      echo 'Multi-node head has existing GPU compute processes' >&2; exit 3;
     }
   else
     bash "$adapter/idle_check.sh"
