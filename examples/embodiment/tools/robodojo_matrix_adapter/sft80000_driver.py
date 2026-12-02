@@ -64,9 +64,25 @@ def run():
                 break
     threading.Thread(target=drain, daemon=True).start()
     started = time.monotonic()
+    guard = None
     try:
-        a, b = rollout.init_worker(), env.init_worker()
-        a.wait(); b.wait()
+        stagger = os.environ.get("SFT80000_STAGGER_INIT") == "1"
+        guard = None
+        if stagger:
+            if smoke or task_name != "general_pickup":
+                raise ValueError("staggered initialization is for the full general_pickup workload")
+            from staggered_init import CgroupGuard, run_staggered_init
+            guard = CgroupGuard(output / "cgroup-admission.jsonl",
+                                limit_ratio=float(os.environ.get("SFT80000_CGROUP_MAX_RATIO", "0.95")))
+            guard.sample("before-model-load")
+            rollout.init_worker().wait()
+            guard.sample("after-model-load")
+            handle = env.init_worker()
+            run_staggered_init(output, handle, 8, guard,
+                               rank_timeout_s=int(os.environ.get("SFT80000_RANK_INIT_TIMEOUT_S", "3600")))
+        else:
+            a, b = rollout.init_worker(), env.init_worker()
+            a.wait(); b.wait()
         residents = rollout.sft_resident().wait()
         topology = env.sft_topology().wait()
         if smoke:
@@ -86,6 +102,14 @@ def run():
         step_start = time.monotonic()
         e = env.interact(input_channel=env_chan, rollout_channel=roll_chan, reward_channel=None)
         r = rollout.generate(input_channel=roll_chan, output_channel=env_chan, actor_channel=actor_chan)
+        if guard is not None:
+            while not (e.done() and r.done()):
+                try:
+                    guard.sample("rollout")
+                except MemoryError:
+                    (output / "init-gates" / "abort").write_text("memory pressure\n")
+                    raise
+                time.sleep(2)
         e.wait(); r.wait()
         elapsed = time.monotonic() - step_start
         after = rollout.sft_resident().wait()
@@ -154,7 +178,13 @@ def run():
         (output / "result.json").write_text(json.dumps(summary, indent=2))
     finally:
         try:
-            env.sft_close().wait()
+            if guard is not None and (output / "init-gates" / "abort").exists():
+                # These are the workers created by this local RLinf group only.
+                for group in (env, rollout):
+                    for item in group.worker_info_list:
+                        ray.kill(item.worker, no_restart=True)
+            else:
+                env.sft_close().wait()
         finally:
             stop.set()
             ray.shutdown()

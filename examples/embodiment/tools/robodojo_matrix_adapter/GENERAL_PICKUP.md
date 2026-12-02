@@ -45,3 +45,13 @@ The controller logs action hashes and executed prefixes, not reconstructable
 training trajectories. Terminal rewards are chunk aggregates; this path does
 not establish per-step PPO or GAE correctness. `maximum_action_slots` is only
 an upper bound: a successful episode may stop within the 50-action chunk.
+
+For a large inventory, `SFT80000_STAGGER_INIT=1` initializes environment ranks
+in order after the existing collective barrier and records actual cgroup-v2
+`memory.current`, `memory.max`, `memory.stat`, and `memory.events` to
+`cgroup-admission.jsonl`. It stops and cleans up owned workers if actual cgroup
+usage reaches `SFT80000_CGROUP_MAX_RATIO` (default 0.95); it does not reject
+based on projected RSS. Each rank has a finite initialization deadline, default
+3600 seconds (`SFT80000_RANK_INIT_TIMEOUT_S`). It also checks memory during
+rollout. Initialization time includes serial rank setup; rollout timing starts
+after all environments are ready. Use the same guard for both comparisons.

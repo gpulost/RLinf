@@ -193,6 +193,24 @@ def register():
         RoboDojoEnv.chunk_step = timed
         RoboDojoEnv._sft_metrics_installed = True
     from rlinf.workers.env.env_worker import EnvWorker, get_env_attr
+    if not getattr(EnvWorker, "_sft_stagger_installed", False):
+        original_setup = EnvWorker._setup_env_and_wrappers
+        original_init = EnvWorker.init_worker
+        def gated_setup(self, *args, **kwargs):
+            if os.environ.get("SFT80000_STAGGER_INIT") == "1":
+                from staggered_init import wait_for_grant
+                wait_for_grant(os.environ["MOCK_OUTPUT"], self._rank,
+                               timeout_s=int(os.environ.get("SFT80000_RANK_INIT_TIMEOUT_S", "3600")))
+            return original_setup(self, *args, **kwargs)
+        def gated_init(self):
+            result = original_init(self)
+            if os.environ.get("SFT80000_STAGGER_INIT") == "1":
+                from staggered_init import mark_rank_ready
+                mark_rank_ready(os.environ["MOCK_OUTPUT"], self._rank)
+            return result
+        EnvWorker._setup_env_and_wrappers = gated_setup
+        EnvWorker.init_worker = gated_init
+        EnvWorker._sft_stagger_installed = True
     def close(self):
         for env in self.env_list:
             closer = get_env_attr(env, "close")
