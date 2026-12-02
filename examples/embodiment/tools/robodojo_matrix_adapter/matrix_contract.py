@@ -28,6 +28,25 @@ def configure_inference_pair(cfg, arm, seeds_path):
         model.refresh8.phase_trace_dir = ""
 
 
+def configure_closed_loop(cfg):
+    """The real rollout uses sampled CoT and both proven Graph optimizations."""
+    cfg.env.train.task_config.random = True
+    cfg.env.train.seeds_path = None
+    cfg.env.train.use_fixed_reset_state_ids = False
+    if (cfg.env.train.max_steps_per_rollout_epoch != 2400
+            or cfg.env.train.rollout_epoch != 1
+            or cfg.actor.model.num_action_chunks != 50):
+        raise ValueError("unexpected rollout schedule")
+    refresh = cfg.rollout.model.refresh8
+    if refresh.native_decode_cuda_graph or not refresh.cot_token_ppo or refresh.text_sampling != "sample":
+        raise ValueError("closed-loop rollout requires sampled CoT with legacy Graph disabled")
+    cfg.rollout.model.inference_optimizations = {
+        "enabled": True, "native_decode_graph": True,
+        "ae_velocity_graph": True, "ae_prefix_stage_once": True,
+        "delimiter_ids_cache": True, "blocked_index_reuse": True,
+    }
+
+
 def validate_topology(ranks, worlds, lanes):
     if len(ranks) != 8 or {r['rank'] for r in ranks} != set(range(8)):
         raise ValueError('expected exactly eight distinct environment ranks')

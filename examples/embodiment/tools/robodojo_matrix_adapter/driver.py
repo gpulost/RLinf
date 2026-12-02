@@ -4,7 +4,7 @@ import ray
 from omegaconf import OmegaConf,open_dict
 from mock_ext import register
 from output_isolation import isolate_outputs
-from matrix_contract import configure_inference_pair, configure_workload, parse_gpu_map, validate_import_source, validate_topology, SCHEMA
+from matrix_contract import configure_closed_loop, configure_inference_pair, configure_workload, parse_gpu_map, validate_import_source, validate_topology, SCHEMA
 register()
 import rlinf,robodojo_runtime
 imports={'rlinf':rlinf.__file__,'robodojo_runtime':robodojo_runtime.__file__}
@@ -26,10 +26,7 @@ with open_dict(cfg):
  configure_inference_pair(cfg, pair_arm, os.environ.get("PAIR_SEEDS_PATH"))
  if os.environ.get("CLOSED_LOOP_POLICY") == "1":
   if pair_arm != "graph":raise ValueError("closed-loop requires graph policy")
-  cfg.env.train.task_config.random = True
-  cfg.env.train.seeds_path = None
-  cfg.env.train.use_fixed_reset_state_ids = False
-  if cfg.env.train.max_steps_per_rollout_epoch != 2400 or cfg.env.train.rollout_epoch != 1 or cfg.actor.model.num_action_chunks != 50:raise ValueError("unexpected rollout schedule")
+  configure_closed_loop(cfg)
 
 cfg=validate_cfg(cfg);(p/'resolved-config.yaml').write_text(OmegaConf.to_yaml(cfg,resolve=True))
 start=time.monotonic();cluster=Cluster(cluster_cfg=cfg.cluster,distributed_log_dir=cfg.runner.per_worker_log_path);place=HybridComponentPlacement(cfg,cluster)
@@ -82,6 +79,9 @@ try:
    rows=[json.loads(line) for line in policy_log.read_text().splitlines()]
    stats=[row['graph_after'] for row in rows if row['graph_after'] is not None]
    if not import_log.is_file() or not stats or stats[-1].get('replays',0)<=0:raise RuntimeError(f"rank {item['rank']} did not use sampled native Graph")
+   if os.environ.get('CLOSED_LOOP_POLICY')=='1':
+    ae=[row['ae_graph_after'] for row in rows if row.get('ae_graph_after') is not None]
+    if not ae or ae[-1].get('replays',0)<=0:raise RuntimeError(f"rank {item['rank']} did not use AE velocity Graph")
  (p/'resident.json').write_text(json.dumps({'ranks':ranks},indent=2))
  records=[json.loads(line) for path in p.glob('chunk-*.jsonl') for line in path.read_text().splitlines()]
  expected=8*48
