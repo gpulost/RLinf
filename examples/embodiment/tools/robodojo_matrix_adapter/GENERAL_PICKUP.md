@@ -27,7 +27,10 @@ with `SFT80000.md`; use `SFT80000_VELOCITY_GRAPH=0` for eager B4.
 For an explicitly allocated GPU, a safety smoke can set `SFT80000_SMOKE=1`,
 `SFT80000_SMOKE_GPU=0`, `SFT80000_SMOKE_LANES=4`, and
 `SFT80000_SMOKE_DECISIONS=5`; this is one world and at most five decisions, not
-a full epoch. It uses the same external policy and real runtime. Verify local
+a full epoch. A full-inventory single-GPU feasibility probe can instead use
+`SFT80000_SMOKE_WORLDS=2`, `SFT80000_SMOKE_LANES=16` and the verified full
+asset root; its results are not a multi-GPU throughput result. Both probes use
+the same external policy and real runtime. Verify local
 GPU idleness and ownership before running. No Job is submitted by the launcher.
 
 A seeded layout RNG derives each lane's sequence from its global lane ID,

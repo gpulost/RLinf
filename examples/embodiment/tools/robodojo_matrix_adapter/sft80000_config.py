@@ -4,17 +4,21 @@ from omegaconf import open_dict
 from matrix_contract import configure_assets_root, configure_workload
 from output_isolation import isolate_outputs
 
-def configure(cfg, checkpoint, output, assets, *, smoke=False, lanes_per_world=16, reset_concurrency=None, task_name="put_bottles_into_dustbin", layout_rng_seed=None, smoke_lanes=2, smoke_decisions=2):
+def configure(cfg, checkpoint, output, assets, *, smoke=False, lanes_per_world=16, reset_concurrency=None, task_name="put_bottles_into_dustbin", layout_rng_seed=None, smoke_lanes=2, smoke_decisions=2, smoke_worlds=1):
     output = Path(output)
     with open_dict(cfg):
         configure_assets_root(cfg, assets)
         if smoke:
-            if smoke_lanes not in (2, 4) or smoke_decisions not in range(1, 7):
-                raise ValueError("smoke requires 2 or 4 lanes and 1–6 decisions")
+            if smoke_worlds not in (1, 2) or smoke_lanes not in (2, 4, 8, 16) or smoke_decisions not in range(1, 7):
+                raise ValueError("probe requires 1–2 worlds, 2/4/8/16 lanes and 1–6 decisions")
             cfg.rollout.pipeline_stage_num = 1
             cfg.env.train.task_config.shared_world = True
             cfg.env.train.task_config.shared_world_lanes_per_world = smoke_lanes
-            cfg.env.train.total_num_envs = smoke_lanes
+            cfg.env.train.total_num_envs = smoke_lanes * smoke_worlds
+            if reset_concurrency is not None:
+                if reset_concurrency < 1:
+                    raise ValueError("reset concurrency must be positive")
+                cfg.env.train.task_config.shared_world_reset_concurrency = reset_concurrency
             cfg.cluster.component_placement.actor = "0"
             cfg.cluster.component_placement["env,rollout"] = "0"
         else:
