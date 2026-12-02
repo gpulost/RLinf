@@ -1266,6 +1266,34 @@ def test_robodojo_shared_world_checks_runtime_before_construction(
         ]
 
 
+def test_robodojo_grouped_world_capability_and_live_topology(monkeypatch):
+    import sys
+    from types import SimpleNamespace
+
+    from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoProcess
+
+    topology = [{"pid": 1301, "lanes": 2}, {"pid": 1302, "lanes": 2}]
+
+    class SharedRuntime:
+        supports_shared_world = True
+
+        def __init__(self, **kwargs):
+            assert kwargs["n_envs"] == 4
+
+        def world_topology(self):
+            return topology
+
+    monkeypatch.setitem(
+        sys.modules, "robodojo_runtime.bridge", SimpleNamespace(VectorEnv=SharedRuntime)
+    )
+    actor_cls = RoboDojoProcess.__ray_metadata__.modified_class
+    config = {"shared_world": True, "shared_world_lanes_per_world": 2}
+    with pytest.raises(RuntimeError, match="supports_shared_world_groups"):
+        actor_cls(config, 4, [0, 1, 2, 3])
+    monkeypatch.setattr(SharedRuntime, "supports_shared_world_groups", True, raising=False)
+    assert actor_cls(config, 4, [0, 1, 2, 3]).world_topology() == topology
+
+
 @pytest.mark.parametrize("enable_online_lerobot", [False, True])
 def test_robodojo_shared_world_stage_and_auto_reset_routing(
     monkeypatch, enable_online_lerobot

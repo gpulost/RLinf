@@ -1,8 +1,8 @@
 diff --git a/README.md b/README.md
-index 2d2f2e5..c90da1e 100644
+index 2d2f2e5..2a4f311 100644
 --- a/README.md
 +++ b/README.md
-@@ -108,13 +108,94 @@ Observations include `full_image`, optional wrist images, flat `state`,
+@@ -108,13 +108,104 @@ Observations include `full_image`, optional wrist images, flat `state`,
  Step returns observations, chunk-total rewards, latched termination/truncation
  arrays of shape `(N,)`, and per-slot info dictionaries. It never auto-resets.
  
@@ -19,8 +19,18 @@ index 2d2f2e5..c90da1e 100644
 +indexed seed list.
 +
 +Set `task_config.shared_world = True` for the ARX-X5
-+`put_bottles_into_dustbin` candidate on Isaac Sim 5.1 with CPU PhysX. One live application
-+advances the vector together, and each lane keeps its own episode counters,
++`put_bottles_into_dustbin` candidate on Isaac Sim 5.1 with CPU PhysX. By default one
++live application advances all the lanes. To schedule several worlds behind one
++RLinf rollout stage, set `rollout.pipeline_stage_num=1` in RLinf and set
++`task_config.shared_world_lanes_per_world` to a positive divisor of the number
++of local slots. For example, 32 local slots with 8 lanes per world create four
++Isaac processes. A step advances the four worlds concurrently and returns their
++results in global slot order. A partial reset contacts only the affected worlds.
++`VectorEnv.world_topology()` queries the simulator PID and actual lane count of
++each running world. If a group step or reset fails, recreate the vector because
++a peer may have already advanced.
++
++Each lane keeps its own episode counters,
 +reward state and terminal observation while shared physics continues. Once the world is running, reset
 +settles the requested layouts in a temporary Isaac process on the same GPU
 +then installs the selected lane states without advancing shared physics.
@@ -1652,7 +1662,7 @@ index 9acfde1..764953d 100644
          def run_control_seq(self, seq, frame_callback=None):
              """Execute a per-frame control sequence, recording an observation
 diff --git a/robodojo_runtime/bridge.py b/robodojo_runtime/bridge.py
-index a7d2463..82569cc 100644
+index a7d2463..682e09f 100644
 --- a/robodojo_runtime/bridge.py
 +++ b/robodojo_runtime/bridge.py
 @@ -14,9 +14,9 @@
@@ -1663,12 +1673,20 @@ index a7d2463..82569cc 100644
 -main thread; multiple slots use spawned workers because CollectEnv resets and
 -advances the whole Isaac scene. No simulator modules are imported at module load.
 +Each native scene is owned by one process. Isolated slots use spawned workers
-+when there is more than one slot. The opt-in shared world has one worker for
-+the vector. No simulator modules are imported at module load.
++when there is more than one slot. In shared mode each world hosts one or more
++lanes in its own worker. No simulator modules are imported at module load.
  """
  
  from __future__ import annotations
-@@ -35,6 +35,7 @@ from typing import Any
+@@ -29,12 +29,15 @@ import random
+ import sys
+ import threading
+ import traceback
++from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+ from pathlib import Path
+ from typing import Any
++from uuid import uuid4
+ 
  import numpy as np
  
  from robodojo_runtime import assets_root, source_root
@@ -1676,7 +1694,7 @@ index a7d2463..82569cc 100644
  
  logger = logging.getLogger(__name__)
  JOINT_KEYS = (
-@@ -46,35 +47,45 @@ JOINT_KEYS = (
+@@ -46,35 +49,45 @@ JOINT_KEYS = (
  DEFAULT_ACTION_DIMS = (6, 6, 1, 1)
  
  
@@ -1736,7 +1754,7 @@ index a7d2463..82569cc 100644
      env.robot_manager.set_origin_endpose()
      env.robot_manager.set_robot_init_state()
      env.reward_manager.init_state()
-@@ -278,10 +289,46 @@ def validate_action(action: dict, action_type: str, action_dims=DEFAULT_ACTION_D
+@@ -278,10 +291,46 @@ def validate_action(action: dict, action_type: str, action_dims=DEFAULT_ACTION_D
      return result
  
  
@@ -1784,7 +1802,7 @@ index a7d2463..82569cc 100644
          self._closed = False
          self.env = None
          self.app = None
-@@ -304,6 +351,14 @@ class NativeEnv:
+@@ -304,6 +353,14 @@ class NativeEnv:
          self._terminated = False
          self._truncated = False
          self._last_obs = None
@@ -1799,7 +1817,7 @@ index a7d2463..82569cc 100644
          from isaaclab.app import AppLauncher
  
          parser = argparse.ArgumentParser()
-@@ -311,22 +366,42 @@ class NativeEnv:
+@@ -311,22 +368,42 @@ class NativeEnv:
          args = parser.parse_args([])
          args.headless = task_config.get("headless", True)
          args.enable_cameras = True
@@ -1846,7 +1864,7 @@ index a7d2463..82569cc 100644
              try:
                  self.close(False)
              except Exception:
-@@ -364,25 +439,8 @@ class NativeEnv:
+@@ -364,25 +441,8 @@ class NativeEnv:
          if self._last_obs is not None and (self._terminated or self._truncated):
              return self._last_obs
          native = self.get_native_obs()
@@ -1874,7 +1892,7 @@ index a7d2463..82569cc 100644
  
      def apply_action(
          self, action: dict, action_type: str = "joint", *, eval_fair: bool = False
-@@ -449,15 +507,32 @@ class NativeEnv:
+@@ -449,15 +509,32 @@ class NativeEnv:
          if threading.current_thread() is not threading.main_thread():
              raise RuntimeError("Isaac teardown must run on the main thread")
          self._closed = True
@@ -1909,7 +1927,7 @@ index a7d2463..82569cc 100644
              if clear_cache:
                  import gc
  
-@@ -469,16 +544,16 @@ class NativeEnv:
+@@ -469,16 +546,16 @@ class NativeEnv:
              manager = getattr(getattr(self.env, "obs_manager", None), "capture_manager", None)
          destroy = getattr(manager, "destroy", None)
          if callable(destroy):
@@ -1933,7 +1951,7 @@ index a7d2463..82569cc 100644
          import omni.replicator.core as rep
          from omni.syntheticdata import SyntheticData
  
-@@ -487,17 +562,30 @@ class NativeEnv:
+@@ -487,17 +564,30 @@ class NativeEnv:
          SyntheticData.Get().reset(usd=False)
          rep.orchestrator.set_capture_on_play(False)
          rep.orchestrator.stop()
@@ -1968,7 +1986,7 @@ index a7d2463..82569cc 100644
              try:
                  result = getattr(native, method)(*args)
                  connection.send((True, result))
-@@ -511,12 +599,18 @@ def _worker(connection, task_config: dict) -> None:
+@@ -511,12 +601,18 @@ def _worker(connection, task_config: dict) -> None:
          connection.send((False, traceback.format_exc()))
      finally:
          if native is not None:
@@ -1989,7 +2007,7 @@ index a7d2463..82569cc 100644
          context = multiprocessing.get_context("spawn")
          self.connection, child = context.Pipe()
          self.process = context.Process(target=_worker, args=(child, task_config))
-@@ -536,10 +630,15 @@ class _RemoteEnv:
+@@ -536,10 +632,15 @@ class _RemoteEnv:
          return result
  
      def call(self, method: str, *args):
@@ -2005,9 +2023,103 @@ index a7d2463..82569cc 100644
          try:
              self.call("close", clear_cache)
          finally:
-@@ -548,15 +647,19 @@ class _RemoteEnv:
+@@ -547,16 +648,114 @@ class _RemoteEnv:
+             self.process.join()
  
  
++class _SharedWorldGroup:
++    """Dispatch a stage batch to its independent simulator processes in slot order."""
++
++    def __init__(self, config, n_envs, lanes_per_world):
++        self.lanes_per_world = lanes_per_world
++        self.worlds = []
++        self._lock = threading.Lock()
++        self._close_lock = threading.Lock()
++        output_root = Path(config.get("save_dir", os.getcwd())) / f"world_group_{uuid4().hex}"
++        try:
++            for index in range(n_envs // lanes_per_world):
++                world_config = dict(config)
++                world_config["save_dir"] = str(output_root / f"world_{index}")
++                self.worlds.append(_RemoteEnv(world_config, n_envs=lanes_per_world))
++        except BaseException:
++            self._close_after_failure()
++            raise
++
++    def call(self, method, *args):
++        with self._lock:
++            worlds = self.worlds
++            if not worlds:
++                raise RuntimeError("RoboDojo shared world group is closed")
++            if method == "check_seeds":
++                # All worlds use the same layout inventory and seed validation.
++                return worlds[0].call(method, *args)
++            if method == "reset":
++                indices, seeds = args
++                requests = {}
++                for index, seed in zip(indices, seeds):
++                    world, lane = divmod(index, self.lanes_per_world)
++                    lanes, local_seeds = requests.setdefault(world, ([], []))
++                    lanes.append(lane)
++                    local_seeds.append(seed)
++            elif method == "step":
++                (actions,) = args
++                requests = {
++                    i: (actions[i * self.lanes_per_world:(i + 1) * self.lanes_per_world],)
++                    for i in range(len(worlds))
++                }
++            elif method in ("world_topology", "get_obs"):
++                requests = {i: () for i in range(len(worlds))}
++            else:
++                raise ValueError(f"Unknown shared world group method {method!r}")
++            if not requests:
++                return None
++            try:
++                # Each socket has one caller. Isaac and all Kit work stay on
++                # the main thread of each world's own process.
++                with ThreadPoolExecutor(max_workers=len(requests)) as pool:
++                    pending = [
++                        pool.submit(worlds[i].call, method, *arguments)
++                        for i, arguments in requests.items()
++                    ]
++                    done, _ = wait(pending, return_when=FIRST_EXCEPTION)
++                    for future in done:
++                        if future.exception() is not None:
++                            # Wake peers still blocked on RPC before exiting the pool.
++                            self._close_after_failure()
++                            future.result()
++                    results = [future.result() for future in pending]
++                if method != "reset":
++                    return [item for world_result in results for item in world_result]
++            except BaseException:
++                # A peer may have committed its step/reset before a world failed.
++                # Discard the whole vector to prevent a retry from double-stepping.
++                self._close_after_failure()
++                raise
++
++    def _close_worlds(self, clear_cache):
++        worlds, self.worlds = self.worlds, []
++        errors = []
++        for world in worlds:
++            try:
++                world.close(clear_cache)
++            except Exception as error:
++                errors.append(error)
++        if errors:
++            raise errors[0]
++
++    def _close_after_failure(self):
++        try:
++            self.close(False)
++        except Exception:
++            logger.exception("Failed to clean up a partial RoboDojo world group")
++
++    def close(self, clear_cache):
++        # SharedWorker.close can interrupt an outstanding RPC; allow a caller
++        # to cancel even while the dispatch thread is waiting for a world.
++        with self._close_lock:
++            self._close_worlds(clear_cache)
++
++
  class VectorEnv:
 -    """RLinf bridge with isolated slots and globally indexed reset seeds.
 +    """RLinf bridge with globally indexed reset seeds.
@@ -2023,11 +2135,12 @@ index a7d2463..82569cc 100644
      """
  
 +    supports_shared_world = True
++    supports_shared_world_groups = True
 +
      def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
          if n_envs <= 0 or len(env_seeds) != n_envs:
              raise ValueError("n_envs must be positive with one seed per slot")
-@@ -565,6 +668,16 @@ class VectorEnv:
+@@ -565,6 +764,28 @@ class VectorEnv:
          self.action_dims = tuple(task_config.get("action_dims", DEFAULT_ACTION_DIMS))
          self._closed = False
          self.envs = []
@@ -2035,16 +2148,28 @@ index a7d2463..82569cc 100644
 +        shared_world = task_config.get("shared_world", False)
 +        if not isinstance(shared_world, bool):
 +            raise ValueError("shared_world must be a boolean")
++        lanes_per_world = task_config.get("shared_world_lanes_per_world", n_envs)
++        if "shared_world_lanes_per_world" in task_config and (
++            not shared_world or type(lanes_per_world) is not int
++            or lanes_per_world <= 0 or n_envs % lanes_per_world
++        ):
++            raise ValueError(
++                "shared_world_lanes_per_world requires shared_world=True "
++                "and a positive integer divisor of n_envs"
++            )
 +        camera_mode = _shared_world_camera_mode(task_config)
 +        if camera_mode == "per_camera":
 +            raise RuntimeError("per_camera is disabled pending warm-reset physics validation")
 +        if shared_world:
-+            self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)
++            if lanes_per_world == n_envs:
++                self._shared = _RemoteEnv(dict(task_config), n_envs=n_envs)
++            else:
++                self._shared = _SharedWorldGroup(task_config, n_envs, lanes_per_world)
 +            return
          try:
              for index in range(n_envs):
                  config = dict(task_config)
-@@ -595,12 +708,19 @@ class VectorEnv:
+@@ -595,12 +816,19 @@ class VectorEnv:
          )
          if len(set(indices)) != len(indices) or any(i < 0 or i >= self.n_envs for i in indices):
              raise IndexError("invalid or duplicate environment index")
@@ -2064,7 +2189,7 @@ index a7d2463..82569cc 100644
          return [self._call(i, "get_obs") for i in range(self.n_envs)]
  
      def step(self, actions) -> tuple:
-@@ -621,7 +741,11 @@ class VectorEnv:
+@@ -621,7 +849,11 @@ class VectorEnv:
              raise ValueError("actions must have shape (N, positive H, sum(action_dims))")
          if not np.isfinite(actions).all():
              raise ValueError("actions must be finite")
@@ -2077,8 +2202,16 @@ index a7d2463..82569cc 100644
          obs, rewards, terminated, truncated, infos = zip(*results)
          return (
              list(obs),
-@@ -633,10 +757,15 @@ class VectorEnv:
+@@ -631,14 +863,26 @@ class VectorEnv:
+             list(infos),
+         )
  
++    def world_topology(self) -> list[dict]:
++        """Return the live process ID and lane count per shared world in slot order."""
++        if self._shared is None:
++            raise RuntimeError("world_topology requires shared_world=True")
++        return self._shared.call("world_topology")
++
      def check_seeds(self, seeds: list[int]) -> list[bool]:
          """Validate seeds against the native layout inventory."""
 +        if self._shared is not None:
@@ -2087,12 +2220,15 @@ index a7d2463..82569cc 100644
  
      def close(self, clear_cache: bool = True) -> None:
          """Close every owned slot even if one slot reports a cleanup error."""
-+        if self._shared is not None:
-+            self._shared.close(clear_cache)
-+            return
          if self._closed:
              return
++        if self._shared is not None:
++            self._shared.close(clear_cache)
++            self._closed = True
++            return
          if self.n_envs == 1 and threading.current_thread() is not threading.main_thread():
+             raise RuntimeError("Isaac teardown must run on the main thread")
+         self._closed = True
 diff --git a/robodojo_runtime/camera_readiness.py b/robodojo_runtime/camera_readiness.py
 new file mode 100644
 index 0000000..6f241b0
@@ -2586,10 +2722,10 @@ index 0000000..41b4e36
 +        raise RuntimeError(f"MDL binding mismatch for {prim_path}: expected {material_path}")
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..089e3e4
+index 0000000..0848d82
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,671 @@
 +"""One Isaac scene with independent RoboDojo episode boundaries."""
 +
 +from copy import deepcopy
@@ -3040,6 +3176,10 @@ index 0000000..089e3e4
 +        self._usable = True
 +        self._layout_rngs = [random.Random() for _ in range(n_envs)]
 +        self._fixtures = None
++
++    def world_topology(self):
++        """Report the actual Isaac process and scene size to the stage owner."""
++        return [{"pid": os.getpid(), "lanes": int(self.env.num_envs)}]
 +
 +    def _require_usable(self):
 +        if self._closed or not self._usable:
@@ -4475,6 +4615,266 @@ index 0000000..61a31a8
 +        pytest.skip("Landlock is unavailable to this process")
 +    assert run.returncode == 0, run.stderr
 +    denied.write_text("parent still has full access")
+diff --git a/tests/test_grouped_worlds.py b/tests/test_grouped_worlds.py
+new file mode 100644
+index 0000000..0bc4a2b
+--- /dev/null
++++ b/tests/test_grouped_worlds.py
+@@ -0,0 +1,254 @@
++"""CPU-only contracts for grouping several shared Worlds behind one VectorEnv."""
++
++import numpy as np
++import pytest
++
++from robodojo_runtime import bridge
++
++
++@pytest.fixture
++def workers(monkeypatch):
++    created = []
++    failures = {}
++
++    class FakeRemote:
++        def __init__(self, config, *, n_envs=None):
++            self.index = len(created)
++            self.lanes = n_envs
++            self.pid = 7000 + self.index
++            self.closed = []
++            self.calls = []
++            if failures.get('construct') == self.index:
++                raise RuntimeError('startup failed')
++            created.append(self)
++
++        def call(self, method, *args):
++            self.calls.append((method, args))
++            if failures.get(method) == self.index:
++                raise RuntimeError(f'{method} failed')
++            if method == 'world_topology':
++                return [{'pid': self.pid, 'lanes': self.lanes}]
++            if method == 'get_obs':
++                return [{'world': self.index, 'lane': lane} for lane in range(self.lanes)]
++            if method == 'reset':
++                return None
++            if method == 'step':
++                actions = args[0]
++                assert actions.shape[0] == self.lanes
++                return [({'world': self.index, 'lane': lane,
++                           'action': actions[lane].copy()},
++                          self.index * 10 + lane, lane == 1, lane == 2,
++                          {'world': self.index, 'lane': lane})
++                        for lane in range(self.lanes)]
++            if method == 'check_seeds':
++                return [True] * len(args[0])
++            raise AssertionError(f'unexpected RPC {method}')
++
++        def close(self, clear_cache=True):
++            self.closed.append(clear_cache)
++
++    monkeypatch.setattr(bridge, '_RemoteEnv', FakeRemote)
++    return created, failures
++
++
++def grouped(lanes=2, count=6):
++    return bridge.VectorEnv({'shared_world': True,
++                             'shared_world_lanes_per_world': lanes},
++                            n_envs=count, env_seeds=list(range(count)))
++
++
++def test_grouped_actions_observations_and_topology(workers):
++    created, _ = workers
++    env = grouped()
++    assert len(created) == 3
++    assert env.world_topology() == [
++        {'pid': 7000, 'lanes': 2}, {'pid': 7001, 'lanes': 2},
++        {'pid': 7002, 'lanes': 2},
++    ]
++    assert [[c[0] for c in w.calls].count('world_topology') for w in created] == [1, 1, 1]
++    created[1].pid = 7999
++    assert env.world_topology()[1] == {'pid': 7999, 'lanes': 2}
++    assert [[c[0] for c in w.calls].count('world_topology') for w in created] == [2, 2, 2]
++    assert env.get_obs() == [{'world': i // 2, 'lane': i % 2} for i in range(6)]
++    actions = np.arange(6 * 3 * 14, dtype=np.float32).reshape(6, 3, 14)
++    obs, rewards, terminated, truncated, info = env.step(actions)
++    for lane in range(6):
++        assert obs[lane]['world'] == lane // 2
++        np.testing.assert_array_equal(obs[lane]['action'], actions[lane])
++        assert info[lane] == {'world': lane // 2, 'lane': lane % 2}
++    np.testing.assert_array_equal(rewards, [0, 1, 10, 11, 20, 21])
++    np.testing.assert_array_equal(terminated, [False, True] * 3)
++    assert not truncated.any()
++    env.close()
++    env.close()
++    assert [w.closed for w in created] == [[True], [True], [True]]
++
++
++def test_dictionary_actions_preserve_global_order(workers):
++    env = grouped()
++    widths = (6, 6, 1, 1)
++    parts = {key: np.full((6, 2, width), i + 1, dtype=np.float32)
++             for i, (key, width) in enumerate(zip(bridge.JOINT_KEYS, widths))}
++    obs, *_ = env.step(parts)
++    expected = np.concatenate([parts[key] for key in bridge.JOINT_KEYS], axis=-1)
++    for lane in range(6):
++        np.testing.assert_array_equal(obs[lane]['action'], expected[lane])
++    env.close()
++
++
++def test_partial_reset_maps_global_indices_and_updates_only_selected_seeds(workers):
++    created, _ = workers
++    env = grouped()
++    env.reset(env_idx=[5, 0, 3], env_seeds=[100, 101, 102, 103, 104, 105])
++    calls = [[args for method, args in worker.calls if method == 'reset'] for worker in created]
++    assert calls == [[([0], [100])], [([1], [103])], [([1], [105])]]
++    assert env.env_seeds == [100, 1, 2, 103, 4, 105]
++    env.close()
++
++
++@pytest.mark.parametrize('method', ['step', 'reset'])
++def test_failed_world_invalidates_and_closes_all_workers(workers, method):
++    created, failures = workers
++    env = grouped()
++    failures[method] = 1
++    with pytest.raises(RuntimeError, match=f'{method} failed'):
++        if method == 'step':
++            env.step(np.zeros((6, 1, 14)))
++        else:
++            env.reset()
++    assert all(len(worker.closed) == 1 for worker in created)
++    with pytest.raises(RuntimeError):
++        env.get_obs()
++    env.close()
++    assert all(len(worker.closed) == 1 for worker in created)
++
++
++def test_partial_startup_failure_closes_already_started_worlds(workers):
++    created, failures = workers
++    failures['construct'] = 2
++    with pytest.raises(RuntimeError, match='startup failed'):
++        grouped()
++    assert len(created) == 2
++    assert all(len(worker.closed) == 1 for worker in created)
++
++
++def test_single_world_backwards_compatible(workers):
++    created, _ = workers
++    env = bridge.VectorEnv({'shared_world': True}, n_envs=4, env_seeds=list(range(4)))
++    assert len(created) == 1
++    assert env.world_topology() == [{'pid': 7000, 'lanes': 4}]
++    assert len(env.get_obs()) == 4
++    env.close()
++    env.close()
++    assert len(created[0].closed) == 1
++
++
++@pytest.mark.parametrize('lanes,count', [(0, 4), (-1, 4), (3, 4), (5, 4), (1.5, 4), (True, 4)])
++def test_invalid_group_size_rejected_before_starting_worker(workers, lanes, count):
++    created, _ = workers
++    with pytest.raises((ValueError, TypeError)):
++        grouped(lanes=lanes, count=count)
++    assert created == []
++
++
++def _cpu_world_process(connection, entered, release, cancelled, lanes):
++    """A real spawned process with a controllable blocking step RPC."""
++    try:
++        while True:
++            if not connection.poll(0.1):
++                if cancelled.is_set():
++                    break
++                continue
++            command, args = connection.recv()
++            if command == 'step':
++                entered.set()
++                release.wait(10)
++                if cancelled.is_set():
++                    connection.send((False, 'cancelled'))
++                else:
++                    actions = args[0]
++                    connection.send((True, [({}, float(i), False, False, {})
++                                            for i in range(len(actions))]))
++            elif command == 'world_topology':
++                import os
++                connection.send((True, [{'pid': os.getpid(), 'lanes': lanes}]))
++            else:
++                connection.send((True, None))
++    except (EOFError, BrokenPipeError):
++        pass
++    finally:
++        connection.close()
++
++
++@pytest.mark.parametrize('cancel', [False, True])
++def test_spawned_worlds_run_concurrently_and_close_cancels(monkeypatch, cancel):
++    import multiprocessing as mp
++    import threading
++
++    ctx = mp.get_context('spawn')
++    release = ctx.Event()
++    spawned = []
++
++    class SpawnRemote:
++        def __init__(self, config, *, n_envs):
++            self.entered = ctx.Event()
++            self.cancelled = ctx.Event()
++            self.parent, child = ctx.Pipe()
++            self.process = ctx.Process(target=_cpu_world_process,
++                                       args=(child, self.entered, release,
++                                             self.cancelled, n_envs))
++            self.process.start()
++            child.close()
++            spawned.append(self)
++
++        def call(self, method, *args):
++            self.parent.send((method, args))
++            ok, result = self.parent.recv()
++            if not ok:
++                raise RuntimeError(result)
++            return result
++
++        def close(self, clear_cache=True):
++            self.cancelled.set()
++            release.set()
++            self.process.join(timeout=5)
++            if self.process.is_alive():
++                self.process.terminate()
++                self.process.join(timeout=5)
++                raise AssertionError('CPU test process failed to exit')
++            self.parent.close()
++
++    monkeypatch.setattr(bridge, '_RemoteEnv', SpawnRemote)
++    env = grouped(lanes=2, count=6)
++    outcomes = []
++
++    def step():
++        try:
++            outcomes.append(env.step(np.zeros((6, 1, 14))))
++        except Exception as exc:
++            outcomes.append(exc)
++
++    thread = threading.Thread(target=step, daemon=True)
++    thread.start()
++    try:
++        assert all(worker.entered.wait(8) for worker in spawned), 'world RPCs were not concurrent'
++        if cancel:
++            env.close()
++        else:
++            release.set()
++        thread.join(timeout=8)
++        assert not thread.is_alive(), 'group dispatch did not finish'
++        assert len(outcomes) == 1
++        if cancel:
++            assert isinstance(outcomes[0], Exception)
++        else:
++            assert not isinstance(outcomes[0], Exception)
++    finally:
++        release.set()
++        env.close()
++        thread.join(timeout=8)
++        for worker in spawned:
++            if worker.process.is_alive():
++                worker.process.terminate()
++                worker.process.join(timeout=5)
++    assert all(not worker.process.is_alive() for worker in spawned)
 diff --git a/tests/test_headless_viewport.py b/tests/test_headless_viewport.py
 new file mode 100644
 index 0000000..a51e62a

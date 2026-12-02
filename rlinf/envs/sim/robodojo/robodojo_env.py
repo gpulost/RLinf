@@ -20,7 +20,8 @@ robodojo_runtime.bridge.VectorEnv:
   resources. ROBODOJO_ASSETS_ROOT is set from cfg.assets_path when provided;
   it names the directory containing Assets/, not Assets/ itself.
   A runtime that supports task_config.shared_world=true advertises
-  VectorEnv.supports_shared_world = True and uses one World for these lanes.
+  VectorEnv.supports_shared_world = True. Group-capable runtimes can divide a
+  single stage batch into worlds of task_config.shared_world_lanes_per_world.
 * reset(env_idx=None, env_seeds=...) resets all or selected slots. Seeds always
   contain n_envs entries, indexed by global slot, even for a partial reset.
 * get_obs() returns n_envs dictionaries with full_image (H, W, 3 uint8),
@@ -184,12 +185,24 @@ class RoboDojoProcess:
                 "VectorEnv.supports_shared_world=True. Install a compatible runtime "
                 "in the env worker's Python environment or set shared_world=false."
             )
+        if (
+            "shared_world_lanes_per_world" in task_config
+            and getattr(VectorEnv, "supports_shared_world_groups", False) is not True
+        ):
+            raise RuntimeError(
+                "shared_world_lanes_per_world requires a RoboDojo runtime "
+                "with VectorEnv.supports_shared_world_groups=True"
+            )
         self.venv = VectorEnv(
             task_config=task_config, n_envs=n_envs, env_seeds=env_seeds
         )
 
     def ready(self) -> None:
         """Confirm construction without touching the scene."""
+
+    def world_topology(self) -> list[dict]:
+        """Query each live Isaac process for the number of lanes in its scene."""
+        return self.venv.world_topology()
 
     def reset(self, env_idx: Any = None, env_seeds: list[int] | None = None) -> None:
         self.venv.reset(env_idx=env_idx, env_seeds=env_seeds)
