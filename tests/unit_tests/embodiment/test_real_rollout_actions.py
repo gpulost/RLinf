@@ -88,3 +88,31 @@ def test_actual_omegaconf_struct_model_merge():
     assert merged.inference_optimizations.ae_velocity_graph is True
     assert merged.inference_optimizations.ae_prefix_stage_once is True
     assert config.actor.model.inference_optimizations.ae_velocity_graph is False
+
+
+def test_closed_loop_adapter_layout_override():
+    from types import SimpleNamespace
+    from matrix_contract import configure_state_action_order
+
+    cfg = SimpleNamespace(env=SimpleNamespace(train=SimpleNamespace(state_action_order="native")))
+    configure_state_action_order(cfg, None)
+    assert cfg.env.train.state_action_order == "native"
+    configure_state_action_order(cfg, "aloha")
+    assert cfg.env.train.state_action_order == "aloha"
+    configure_state_action_order(cfg, "native")
+    assert cfg.env.train.state_action_order == "native"
+    with pytest.raises(ValueError, match="MATRIX_STATE_ACTION_ORDER"):
+        configure_state_action_order(cfg, "typo")
+
+
+def test_aloha_layout_maps_native_bimanual_state_and_action():
+    from rlinf.envs.sim.robodojo.robodojo_env import state_action_permutations
+
+    to_policy, to_environment = state_action_permutations("aloha", [6, 6, 1, 1])
+    physical_state = torch.tensor(list(range(12)) + [20, 21])
+    expected_policy_state = torch.tensor(list(range(6)) + [20] + list(range(6, 12)) + [21])
+    assert torch.equal(physical_state[to_policy], expected_policy_state)
+
+    policy_action = torch.tensor(list(range(6)) + [20] + list(range(6, 12)) + [21])
+    assert torch.equal(policy_action[to_environment], physical_state)
+    assert state_action_permutations("native", [6, 6, 1, 1]) == (None, None)

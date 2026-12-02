@@ -52,6 +52,15 @@ def configure_closed_loop(cfg):
     }
 
 
+def configure_state_action_order(cfg, order):
+    """Select the adapter layout expected by the policy for this run."""
+    if order is None:
+        return
+    if order not in ("native", "aloha"):
+        raise ValueError("MATRIX_STATE_ACTION_ORDER must be native or aloha")
+    cfg.env.train.state_action_order = order
+
+
 def validate_topology(ranks, worlds, lanes):
     if len(ranks) != 8 or {r['rank'] for r in ranks} != set(range(8)):
         raise ValueError('expected exactly eight distinct environment ranks')
