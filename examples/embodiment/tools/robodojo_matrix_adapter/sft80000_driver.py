@@ -1,0 +1,125 @@
+"""One 8-GPU RLinf rollout with the original checkpoint-80000 action contract."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import threading
+import time
+
+import ray
+from omegaconf import OmegaConf
+from sft80000_ext import register
+from matrix_contract import parse_gpu_map, validate_import_source, validate_topology
+from sft80000_config import configure
+from action_provenance import verify_action_transport
+
+register()
+import rlinf
+import robodojo_runtime
+from rlinf.config import validate_cfg
+from rlinf.scheduler import Cluster, Channel
+from rlinf.utils.placement import HybridComponentPlacement
+from rlinf.workers.env.env_worker import EnvWorker
+from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+
+def run():
+    output = Path(os.environ["MOCK_OUTPUT"])
+    validate_import_source("rlinf", rlinf.__file__, os.environ["MATRIX_RLINF_ROOT"])
+    validate_import_source("robodojo_runtime", robodojo_runtime.__file__, os.environ["MATRIX_RUNTIME_ROOT"])
+    cfg = OmegaConf.load(os.environ["MATRIX_CONFIG_PATH"])
+    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"]))
+    (output / "resolved-config.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
+    cluster = Cluster(cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path)
+    placement = HybridComponentPlacement(cfg, cluster)
+    rollout = MultiStepRolloutWorker.create_group(cfg).launch(cluster, name=cfg.rollout.group_name,
+                                                              placement_strategy=placement.get_strategy("rollout"))
+    env = EnvWorker.create_group(cfg).launch(cluster, name=cfg.env.group_name,
+                                            placement_strategy=placement.get_strategy("env"))
+    actor_chan, env_chan, roll_chan = (Channel.create(name) for name in ("SftSink", "Env", "Rollout"))
+    counts, errors, stop = {}, [], threading.Event()
+    def drain():
+        while not stop.is_set():
+            try:
+                name = type(actor_chan.get()).__name__
+                counts[name] = counts.get(name, 0) + 1
+            except Exception as exc:
+                errors.append(repr(exc))
+                break
+    threading.Thread(target=drain, daemon=True).start()
+    started = time.monotonic()
+    try:
+        a, b = rollout.init_worker(), env.init_worker()
+        a.wait(); b.wait()
+        residents = rollout.sft_resident().wait()
+        topology = env.sft_topology().wait()
+        validate_topology(topology, 2, 16)
+        (output / "topology.json").write_text(json.dumps(topology, indent=2))
+        ready = time.monotonic()
+        env.set_global_step(0).wait(); rollout.set_global_step(0).wait()
+        step_start = time.monotonic()
+        e = env.interact(input_channel=env_chan, rollout_channel=roll_chan, reward_channel=None)
+        r = rollout.generate(input_channel=roll_chan, output_channel=env_chan, actor_channel=actor_chan)
+        e.wait(); r.wait()
+        elapsed = time.monotonic() - step_start
+        after = rollout.sft_resident().wait()
+        if env.sft_topology().wait() != topology:
+            raise RuntimeError("runtime topology changed during rollout")
+        gpu_output = subprocess.check_output(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid",
+                                               "--format=csv,noheader,nounits"], text=True)
+        gpu_by_pid = parse_gpu_map(gpu_output)
+        starts = {item["rank"]: item for item in residents}
+        rank_gpu = {}
+        for item in after:
+            before = starts[item["rank"]]
+            params = item["parameter_bytes_by_device"]
+            if item["stage_count"] != 1 or item["pid"] != before["pid"] or params != before["parameter_bytes_by_device"]:
+                raise RuntimeError("policy residency or stage changed")
+            if not params or any(not key.startswith("cuda") for key in params) or sum(params.values()) <= 0:
+                raise RuntimeError(f"policy weights are not CUDA resident: {params}")
+            uuids = gpu_by_pid.get(item["pid"], set())
+            if len(uuids) != 1:
+                raise RuntimeError("policy process does not occupy exactly one GPU")
+            rank_gpu[item["rank"]] = next(iter(uuids))
+        if set(rank_gpu) != set(range(8)) or len(set(rank_gpu.values())) != 8:
+            raise RuntimeError("expected one real model per GPU")
+        for rank in topology:
+            for world in rank["stages"][0]:
+                if gpu_by_pid.get(world["pid"], set()) != {rank_gpu[rank["rank"]]}:
+                    raise RuntimeError("world and policy are on different GPUs")
+        (output / "residency.json").write_text(json.dumps({"start": residents, "end": after}, indent=2))
+        rows = [json.loads(line) for path in output.glob("chunk-*.jsonl") for line in path.read_text().splitlines()]
+        policy_rows = [json.loads(line) for path in output.glob("sft-policy-*.jsonl") for line in path.read_text().splitlines()]
+        if len(rows) != 384 or any(row["requested_lanes"] != 32 or row["horizon"] != 50 for row in rows):
+            raise RuntimeError("rollout did not complete all 8 × 48 policy batches")
+        proof = verify_action_transport(policy_rows, rows, expected_lanes=12288)
+        policy_files = list(output.glob("sft-policy-*.jsonl"))
+        chunk_files = list(output.glob("chunk-*.jsonl"))
+        if len(policy_files) != 8 or len(chunk_files) != 8 or any(
+            len(path.read_text().splitlines()) != 48 for path in policy_files + chunk_files
+        ):
+            raise RuntimeError("expected 48 action batches on each policy and environment rank")
+        if os.environ.get("SFT80000_VELOCITY_GRAPH") == "1":
+            for path in policy_files:
+                final = json.loads(path.read_text().splitlines()[-1]).get("graph_stats")
+                if not isinstance(final, dict) or final.get("replays", 0) <= 0:
+                    raise RuntimeError(f"requested graph did not replay: {path}")
+        completed = [lane for row in rows for lane in row["lanes"] if lane["terminated"] or lane["truncated"]]
+        summary = {"initialization_seconds_including_env_reset": ready - started,
+                   "rollout_seconds": elapsed, "policy_decisions": len(rows) * 32,
+                   "maximum_action_slots": len(rows) * 32 * 50,
+                   "executed_steps": sum(row["executed"] for row in rows),
+                   "completed_episodes": len(completed),
+                   "successful_episodes": sum(bool(x["success_once"]) for x in completed),
+                   "action_transport": proof, "sink_counts": counts, "sink_errors": errors}
+        (output / "result.json").write_text(json.dumps(summary, indent=2))
+    finally:
+        try:
+            env.sft_close().wait()
+        finally:
+            stop.set()
+            ray.shutdown()
+
+
+if __name__ == "__main__":
+    run()
