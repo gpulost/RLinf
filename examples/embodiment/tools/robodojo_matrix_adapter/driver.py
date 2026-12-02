@@ -59,6 +59,7 @@ try:
  gpu_by_pid=gpu_map();starts={x['rank']:x for x in start_resident};ranks=[]
  for item in end_resident:
   before=starts[item['rank']];uuids=gpu_by_pid.get(item['pid'],set());uuid=next(iter(uuids)) if len(uuids)==1 else None
+  if os.environ.get('CLOSED_LOOP_POLICY')=='1' and (item['cuda_launch_blocking'] is not None or before['cuda_launch_blocking'] is not None):raise RuntimeError('rollout worker inherited CUDA_LAUNCH_BLOCKING')
   if item['stage_count']!=1 or before['stage_count']!=1 or not uuid or before['pid']!=item['pid'] or before['cuda_parameter_bytes']!=item['cuda_parameter_bytes'] or item['non_cuda_parameter_bytes'] or before['non_cuda_parameter_bytes']:
    raise RuntimeError(f'residency changed or missing: {before} {item} uuid={uuid}')
   ranks.append(dict(item,gpu_uuid=uuid,verified_start=True,verified_end=True,start=before))
