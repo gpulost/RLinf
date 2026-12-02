@@ -41,7 +41,7 @@ try:
  if end_topology!=topology:raise RuntimeError('world topology changed during rollout')
  print('MOCK_ROLLOUT_SECONDS',end-run,'TOTAL_SINCE_DRIVER',end-start,'SINK_COUNTS',counts,flush=True)
  def gpu_map():
-  data=subprocess.check_output(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader,nounits'],text=True)
+  data=subprocess.check_output(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader,nounits'],text=True,timeout=10)
   return {int(a.strip()):b.strip() for a,b in (line.split(',') for line in data.splitlines() if line.strip())}
  gpu_by_pid=gpu_map();starts={x['rank']:x for x in start_resident};ranks=[]
  for item in end_resident:

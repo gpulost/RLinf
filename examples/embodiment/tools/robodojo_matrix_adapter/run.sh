@@ -24,8 +24,8 @@ export RAY_TMPDIR="/tmp/rds-matrix-${MATRIX_WORLDS}-${MATRIX_LANES}-$$" TRITON_C
 export NCCL_MIN_NCHANNELS=1 NCCL_ALGO=Ring NCCL_P2P_DISABLE=1 NCCL_SHM_DISABLE=1 NCCL_IB_DISABLE=1 NCCL_SOCKET_IFNAME=lo NCCL_CUMEM_ENABLE=0 CUDA_LAUNCH_BLOCKING=1
 unset CUDA_VISIBLE_DEVICES RAY_ADDRESS ROBODOJO_CANDIDATE_CAMERA_DIAGNOSTICS
 mkdir -p "$RAY_TMPDIR"
-if [ -n "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" ]; then
-  printf '%s\n' 'Refusing to run: GPU compute processes are already present.' >&2
+if ! bash "$MOCK_ADAPTER_DIR/idle_check.sh"; then
+  echo 'GPU preflight did not verify idle state' >&2
   exit 3
 fi
 nvidia-smi --query-gpu=timestamp,uuid,memory.used,utilization.gpu --format=csv -l 5 > "$MOCK_OUTPUT/gpu-samples.csv" &
@@ -34,7 +34,7 @@ trap 'kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null |
 /tmp/robodojo-rlinf-recovery-20261202/bin/python "$MOCK_ADAPTER_DIR/driver.py"
 status=$?
 if [ "$status" -ne 0 ]; then exit "$status"; fi
-if [ -n "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)" ]; then
-  printf '%s\n' 'GPU compute processes remain after case; stopping matrix.' >&2
+if ! bash "$MOCK_ADAPTER_DIR/idle_check.sh"; then
+  echo 'GPU cleanup did not verify idle state' >&2
   exit 4
 fi
