@@ -20,13 +20,17 @@ def validate_topology(ranks, worlds, lanes):
         raise ValueError('world process identities must be unique across ranks')
 
 
-def configure_workload(cfg, worlds, lanes):
+def configure_workload(cfg, worlds, lanes, reset_concurrency=None):
     if worlds not in (1, 2, 4) or lanes not in (4, 8, 16):
         raise ValueError('unsupported matrix dimensions')
     cfg.env.train.task_config.shared_world = True
     cfg.rollout.pipeline_stage_num = 1
     cfg.env.train.task_config.shared_world_lanes_per_world = lanes
     cfg.env.train.total_num_envs = 8 * worlds * lanes
+    if reset_concurrency is not None:
+        if type(reset_concurrency) is not int or reset_concurrency < 1:
+            raise ValueError('reset concurrency must be a positive integer')
+        cfg.env.train.task_config.shared_world_reset_concurrency = reset_concurrency
 
 
 def validate_import_source(name, source, root):
