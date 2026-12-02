@@ -1,12 +1,58 @@
-import os,time,json,datetime,torch
+import os,time,json,datetime,torch,hashlib,numpy as np,sys
 from pathlib import Path
 
-def mock_predict(self,env_obs,**kwargs):
- b=len(env_obs['states']);h=50;a=14
- return torch.zeros((b,h,a),dtype=torch.float32),{'prev_logprobs':torch.zeros((b,h,a)),'prev_values':torch.zeros((b,2561)),'forward_inputs':{'mock':torch.zeros((b,1))}}
-def mock_value(self,env_obs,**kwargs):return torch.zeros((len(env_obs['states']),2561))
+def _input_hash(env_obs):
+ h=hashlib.sha256()
+ for key in ('main_images','wrist_images','states','task_descriptions'):
+  h.update(key.encode()+b'\0');value=env_obs.get(key)
+  if value is None:h.update(b'none');continue
+  if key=='task_descriptions':h.update(json.dumps(list(value),ensure_ascii=False,separators=(',',':')).encode());continue
+  if torch.is_tensor(value):value=value.detach().cpu().numpy()
+  a=np.ascontiguousarray(value);h.update(str(a.dtype).encode()+str(a.shape).encode());h.update(a.tobytes())
+ return h.hexdigest()
+
+def _run_and_discard(policy, method, env_obs, original, kwargs):
+    batch = len(env_obs["states"])
+    arm = os.environ.get("PAIR_ARM")
+    if arm is not None:
+        digest = _input_hash(env_obs)
+        stats = None
+        if arm == "graph":
+            stats = getattr(policy.dm05, "native_decode_graph_stats", None)
+            if not callable(stats):
+                raise RuntimeError("sampled model Graph stats unavailable")
+        torch.cuda.synchronize()
+        start = time.monotonic()
+        before = stats() if stats else None
+        if arm in ("real", "graph"):
+            original(env_obs=env_obs, **kwargs)
+        torch.cuda.synchronize()
+        record = {
+            "method": method, "batch": batch, "input_hash": digest,
+            "seconds": time.monotonic() - start, "graph_before": before,
+            "graph_after": stats() if stats else None,
+        }
+        path = Path(os.environ["MOCK_OUTPUT"]) / f"pair-policy-{os.getpid()}.jsonl"
+        with path.open("a") as stream:
+            stream.write(json.dumps(record) + "\n")
+    values = torch.zeros((batch, 2561))
+    if method == "value":
+        return values
+    actions = torch.zeros((batch, 50, 14), dtype=torch.float32)
+    return actions, {
+        "prev_logprobs": torch.zeros_like(actions), "prev_values": values,
+        "forward_inputs": {"mock": torch.zeros((batch, 1))},
+    }
 
 def register():
+ if os.environ.get('PAIR_ARM')=='graph' and os.environ.get('GROUP_NAME')=='RolloutGroup':
+  root=Path(os.environ['GRAPH_DEXBOTIC_ROOT']).resolve()
+  if any(x=='dexbotic' or x.startswith('dexbotic.') for x in sys.modules):raise RuntimeError('dexbotic already imported before rollout model source selection')
+  sys.path.insert(0,str(root))
+  import importlib
+  actual=importlib.import_module('dexbotic.rl.pi05.register').__file__
+  if not Path(actual).resolve().is_relative_to(root):raise RuntimeError('wrong rollout dexbotic source')
+  with (Path(os.environ['MOCK_OUTPUT'])/f'graph-import-{os.getpid()}.json').open('w') as stream:json.dump({'group':os.environ['GROUP_NAME'],'dexbotic_register':actual},stream)
  from ablation_ext import register as original
  original()
  from rlinf.models import register_model
@@ -14,8 +60,11 @@ def register():
  import types
  def builder(cfg,torch_dtype=None):
   policy=actual_builder(cfg,torch_dtype=torch_dtype)
-  policy.predict_action_batch=types.MethodType(mock_predict,policy)
-  policy.predict_value_batch=types.MethodType(mock_value,policy)
+  action=policy.predict_action_batch;value=policy.predict_value_batch
+  def predict(self,env_obs,**kwargs):return _run_and_discard(self,'action',env_obs,action,kwargs)
+  def bootstrap(self,env_obs,**kwargs):return _run_and_discard(self,'value',env_obs,value,kwargs)
+  policy.predict_action_batch=types.MethodType(predict,policy)
+  policy.predict_value_batch=types.MethodType(bootstrap,policy)
   return policy
  register_model('dm05_pi05',builder,category='embodied',force=True)
  from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
@@ -45,7 +94,7 @@ def register():
  def timed(self,actions):
   t=time.monotonic();result=orig(self,actions);dt=time.monotonic()-t
   _,_,terminated,truncated,infos=result;info=infos[-1];mask=info.get('executed_mask')
-  record={'time':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),'pid':os.getpid(),'instance':id(self),'requested_lanes':int(actions.shape[0]),'horizon':int(actions.shape[1]),'executed':int(mask.sum().item()) if mask is not None else None,'terminated':int(terminated.any(dim=1).sum().item()),'truncated':int(truncated.any(dim=1).sum().item()),'seconds':dt}
+  record={'seed_offset':self.seed_offset,'time':datetime.datetime.now(datetime.timezone(datetime.timedelta(hours=8))).isoformat(),'pid':os.getpid(),'instance':id(self),'requested_lanes':int(actions.shape[0]),'horizon':int(actions.shape[1]),'executed':int(mask.sum().item()) if mask is not None else None,'terminated':int(terminated.any(dim=1).sum().item()),'truncated':int(truncated.any(dim=1).sum().item()),'seconds':dt}
   with (Path(os.environ['MOCK_OUTPUT'])/f'chunk-{os.getpid()}.jsonl').open('a') as f:f.write(json.dumps(record)+'\n')
   return result
  RoboDojoEnv.chunk_step=timed;RoboDojoEnv._mock_metrics_installed=True

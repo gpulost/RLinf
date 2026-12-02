@@ -1,16 +1,22 @@
 # RoboDojo resident-policy mock matrix controller
 
-This controller plans and summarizes eight-GPU tests. It does not supply or validate
-an experiment adapter; use an adapter derived from a successfully validated
-single-case experiment. Do not start the matrix while another experiment uses
-its GPUs. Run it inside the designated job after the single-case comparison
-supports proceeding and after checking that the job is idle.
+This controller plans and summarizes eight-GPU tests. Run the included
+`robodojo_matrix_adapter/run.sh` inside the designated job after checking GPU
+availability. The adapter verifies the live World layout, policy residency and
+per-rank GPU assignments.
 
 `python robodojo_mock_matrix.py plan` prints the nine cases. W is the number
-of World instances per GPU, mapped by the adapter to `pipeline_stage_num`; L
-is the number of lanes per World. Total environments equal `8 * W * L`. The
-48 requested action chunks per stage are held constant, so total workload
-changes across cases. Executed steps, resets and wall time must all be reported.
+of live World instances per GPU. L is the number of lanes per World.
+Every case uses one rollout inference stage per GPU, with `W * L` local
+environments and `8 * W * L` in total. Each stage collects 48 chunks.
+Report actual executed steps, truncations and rollout wall time for each case.
+
+The ordinary mock keeps the real policy resident and returns zero actions.
+For a fixed-observation comparison, run `PAIR_ARM=mock`, `real` and optionally
+`graph` in separate output roots with the same `PAIR_SEEDS_PATH`. All arms
+send zero actions to the simulator. The real and Graph arms also execute the
+policy and record hashes of its inputs. The Graph arm loads its model from
+`GRAPH_DEXBOTIC_ROOT` and checks actual replay counters on each rollout rank.
 
 The `run --output DIR [--repetitions N] [--case w1-l4 ...] ADAPTER [ARGS...]` command runs cases
 serially. It sets `MATRIX_WORLDS`, `MATRIX_LANES`, `MATRIX_GPUS`,

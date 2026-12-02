@@ -2,6 +2,32 @@
 SCHEMA = 'one-stage-multiworld-v1'
 
 
+def configure_inference_pair(cfg, arm, seeds_path):
+    """Use identical fixed resets only when an inference comparison is requested."""
+    if arm is None:
+        return
+    if arm not in ("real", "mock", "graph"):
+        raise ValueError("PAIR_ARM must be real, mock or graph")
+    if not seeds_path:
+        raise ValueError("PAIR_SEEDS_PATH is required for paired inference")
+    if arm == "graph":
+        sampling = cfg.rollout.model.refresh8
+        if sampling.native_decode_cuda_graph or not sampling.cot_token_ppo or sampling.text_sampling != "sample":
+            raise ValueError("Graph arm requires sampled CoT PPO with the refresh8 Graph disabled")
+        cfg.rollout.model.inference_optimizations = {
+            "enabled": True,
+            "native_decode_graph": True,
+            "delimiter_ids_cache": True,
+            "blocked_index_reuse": True,
+        }
+    cfg.env.train.task_config.random = False
+    cfg.env.train.seeds_path = seeds_path
+    cfg.env.train.use_fixed_reset_state_ids = True
+    for model in (cfg.actor.model, cfg.rollout.model):
+        model.refresh8.record_dir = ""
+        model.refresh8.phase_trace_dir = ""
+
+
 def validate_topology(ranks, worlds, lanes):
     if len(ranks) != 8 or {r['rank'] for r in ranks} != set(range(8)):
         raise ValueError('expected exactly eight distinct environment ranks')

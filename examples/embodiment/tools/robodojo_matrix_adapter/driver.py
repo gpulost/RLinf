@@ -4,7 +4,7 @@ import ray
 from omegaconf import OmegaConf,open_dict
 from mock_ext import register
 from output_isolation import isolate_outputs
-from matrix_contract import configure_workload, parse_gpu_map, validate_import_source, validate_topology, SCHEMA
+from matrix_contract import configure_inference_pair, configure_workload, parse_gpu_map, validate_import_source, validate_topology, SCHEMA
 register()
 import rlinf,robodojo_runtime
 imports={'rlinf':rlinf.__file__,'robodojo_runtime':robodojo_runtime.__file__}
@@ -22,6 +22,9 @@ with open_dict(cfg):
  configure_workload(cfg,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']),reset_concurrency)
  if cfg.env.train.total_num_envs != int(os.environ['MATRIX_TOTAL_ENVS']):raise ValueError('total environment count disagrees with matrix case')
  cfg=isolate_outputs(cfg,p)
+ pair_arm = os.environ.get("PAIR_ARM")
+ configure_inference_pair(cfg, pair_arm, os.environ.get("PAIR_SEEDS_PATH"))
+
 cfg=validate_cfg(cfg);(p/'resolved-config.yaml').write_text(OmegaConf.to_yaml(cfg,resolve=True))
 start=time.monotonic();cluster=Cluster(cluster_cfg=cfg.cluster,distributed_log_dir=cfg.runner.per_worker_log_path);place=HybridComponentPlacement(cfg,cluster)
 roll=MultiStepRolloutWorker.create_group(cfg).launch(cluster,name=cfg.rollout.group_name,placement_strategy=place.get_strategy('rollout'))
@@ -56,13 +59,19 @@ try:
  for entry in topology:
   for world in entry['stages'][0]:
    if gpu_by_pid.get(world['pid'],set()) != {rank_gpu[entry['rank']]}:raise RuntimeError(f'world GPU does not match policy rank: {entry} {gpu_by_pid.get(world["pid"])}')
+ if pair_arm == "graph":
+  for item in ranks:
+   policy_log=p/f"pair-policy-{item['pid']}.jsonl";import_log=p/f"graph-import-{item['pid']}.json"
+   rows=[json.loads(line) for line in policy_log.read_text().splitlines()]
+   stats=[row['graph_after'] for row in rows if row['graph_after'] is not None]
+   if not import_log.is_file() or not stats or stats[-1].get('replays',0)<=0:raise RuntimeError(f"rank {item['rank']} did not use sampled native Graph")
  (p/'resident.json').write_text(json.dumps({'ranks':ranks},indent=2))
  records=[json.loads(line) for path in p.glob('chunk-*.jsonl') for line in path.read_text().splitlines()]
  expected=8*48
  if len(records)!=expected or any(x['executed'] is None or x['horizon']!=50 or x['requested_lanes']!=int(os.environ['MATRIX_LANES'])*int(os.environ['MATRIX_WORLDS']) for x in records):
   raise RuntimeError(f'chunk instrumentation mismatch: {len(records)} vs {expected}')
  executed=sum(x['executed'] for x in records);resets=sum(x['terminated']+x['truncated'] for x in records)
- (p/'result.json').write_text(json.dumps({'schema':SCHEMA,'reset_concurrency':reset_concurrency,'initialization_seconds':ready-init,'rollout_seconds':end-run,'executed_steps':executed,'resets':resets,'chunk_batches':len(records),'total_seconds':end-start,'sink_counts':counts,'env_result_ranks':len(env_results)},indent=2))
+ (p/'result.json').write_text(json.dumps({'schema':SCHEMA,'pair_arm':pair_arm,'reset_concurrency':reset_concurrency,'initialization_seconds':ready-init,'rollout_seconds':end-run,'executed_steps':executed,'resets':resets,'chunk_batches':len(records),'total_seconds':end-start,'sink_counts':counts,'env_result_ranks':len(env_results)},indent=2))
 except BaseException:
  traceback.print_exc();raise
 finally:

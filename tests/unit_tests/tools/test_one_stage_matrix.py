@@ -84,5 +84,11 @@ class TestOneStageMatrix(unittest.TestCase):
             result=json.loads((path/'result.json').read_text());result['schema']=contract.SCHEMA
             (path/'result.json').write_text(json.dumps(result))
             self.assertEqual(controller.read_run(path)['executed_per_second'],2)
+            self.assertIsNone(controller.read_run(path)['pair_arm'])
+            (path/'pair-policy-1.jsonl').touch()
+            self.assertEqual(controller.read_run(path)['pair_arm'], 'unlabelled-pair')
+            result['pair_arm'] = 'graph'
+            (path/'result.json').write_text(json.dumps(result))
+            self.assertEqual(controller.read_run(path)['pair_arm'], 'graph')
 
 if __name__ == '__main__': unittest.main()

@@ -44,7 +44,9 @@ def run(args):
                     try:
                         status = json.loads((old / 'exit.json').read_text())
                         if status['returncode'] == 0:
-                            read_run(old)
+                            prior = read_run(old)
+                            if prior['pair_arm'] != os.environ.get('PAIR_ARM'):
+                                raise RuntimeError(f'{old}: inference mode differs. Use a separate output for this mode.')
                             complete = True
                             break
                     except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError):
@@ -100,7 +102,10 @@ def read_run(directory):
             raise ValueError(f'{directory}: residency check failed for rank {rank["rank"]}')
     if result['rollout_seconds'] <= 0 or result['executed_steps'] < 0:
         raise ValueError(f'{directory}: invalid timing or executed steps')
-    return dict(case, reset_concurrency=result.get('reset_concurrency'), seconds=result['rollout_seconds'],
+    pair_arm = result.get('pair_arm')
+    if 'pair_arm' not in result and any(directory.glob('pair-policy-*.jsonl')):
+        pair_arm = 'unlabelled-pair'
+    return dict(case, pair_arm=pair_arm, reset_concurrency=result.get('reset_concurrency'), seconds=result['rollout_seconds'],
                 executed=result['executed_steps'],
                 executed_per_second=result['executed_steps']/result['rollout_seconds'],
                 resets=result['resets'])
@@ -123,7 +128,10 @@ def summary(args):
         modes = {r['reset_concurrency'] for r in runs}
         if len(modes) != 1:
             raise ValueError(f"{case['name']}: mixed reset concurrency measurements")
-        rows.append(dict(case=case['name'], reset_concurrency=next(iter(modes)), repeats=len(runs), envs=case['total_envs'],
+        arms = {r['pair_arm'] for r in runs}
+        if len(arms) != 1 or 'unlabelled-pair' in arms:
+            raise ValueError(f"{case['name']}: cannot aggregate mixed or unlabelled inference arms")
+        rows.append(dict(case=case['name'], pair_arm=next(iter(arms)), reset_concurrency=next(iter(modes)), repeats=len(runs), envs=case['total_envs'],
                          median_seconds=statistics.median(r['seconds'] for r in runs),
                          median_executed_per_second=statistics.median(r['executed_per_second'] for r in runs),
                          median_resets=statistics.median(r['resets'] for r in runs)))
