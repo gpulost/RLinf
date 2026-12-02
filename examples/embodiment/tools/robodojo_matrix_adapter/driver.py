@@ -4,7 +4,7 @@ import ray
 from omegaconf import OmegaConf,open_dict
 from mock_ext import register
 from output_isolation import isolate_outputs
-from matrix_contract import configure_closed_loop, configure_inference_pair, configure_workload, parse_gpu_map, validate_import_source, validate_topology, SCHEMA
+from matrix_contract import configure_closed_loop, configure_inference_pair, configure_workload, configure_state_action_order, parse_gpu_map, validate_import_source, validate_topology, SCHEMA
 register()
 import rlinf,robodojo_runtime
 imports={'rlinf':rlinf.__file__,'robodojo_runtime':robodojo_runtime.__file__}
@@ -20,6 +20,7 @@ p=Path(os.environ['MOCK_OUTPUT']);cfg=OmegaConf.load('/dexmal-jingxinghui-data/o
 with open_dict(cfg):
  reset_concurrency=int(os.environ['MATRIX_RESET_CONCURRENCY']) if os.environ.get('MATRIX_RESET_CONCURRENCY') else None
  configure_workload(cfg,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']),reset_concurrency)
+ configure_state_action_order(cfg, os.environ.get('MATRIX_STATE_ACTION_ORDER'))
  if cfg.env.train.total_num_envs != int(os.environ['MATRIX_TOTAL_ENVS']):raise ValueError('total environment count disagrees with matrix case')
  cfg=isolate_outputs(cfg,p)
  pair_arm = os.environ.get("PAIR_ARM")

@@ -18,6 +18,12 @@ send zero actions to the simulator. The real and Graph arms also execute the
 policy and record hashes of its inputs. The Graph arm loads its model from
 `GRAPH_DEXBOTIC_ROOT` and checks actual replay counters on each rollout rank.
 
+For a W1 policy using the interleaved left-arm, left-gripper, right-arm,
+right-gripper layout with the RoboDojo native layout, set
+`MATRIX_STATE_ACTION_ORDER=aloha` for the adapter. This selects the existing
+bidirectional state and action permutation. Record the policy's normalization
+and physical gripper conventions separately when evaluating task behavior.
+
 The `run --output DIR [--repetitions N] [--case w1-l4 ...] ADAPTER [ARGS...]` command runs cases
 serially. It sets `MATRIX_WORLDS`, `MATRIX_LANES`, `MATRIX_GPUS`,
 `MATRIX_TOTAL_ENVS`, and a unique `MATRIX_OUTPUT`. The adapter must apply those
