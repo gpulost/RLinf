@@ -34,3 +34,18 @@ def test_unmatched_observations_rejected(tmp_path):
         (d/'chunk-1.jsonl').write_text(json.dumps({'seed_offset':0,'executed':1,'terminated':0,'truncated':0})+'\n')
         (d/'pair-policy-1.jsonl').write_text(json.dumps({'method':'action','batch':1,'input_hash':arm,'seconds':1})+'\n')
     with pytest.raises(ValueError,match='not a matched pair'):compare.validate(tmp_path)
+
+
+def test_graph_arm_executes_original_and_records_stats(monkeypatch,tmp_path):
+    ext=load('mock_ext');monkeypatch.setattr(torch.cuda,'synchronize',lambda:None)
+    monkeypatch.setenv('MOCK_OUTPUT',str(tmp_path));monkeypatch.setenv('PAIR_ARM','graph')
+    class Model:
+        replays=0
+        def native_decode_graph_stats(self):return {'replays':self.replays,'fallbacks':0}
+    model=Model();policy=type('P',(),{'dm05':model})()
+    obs={'main_images':torch.ones((1,2,2,3),dtype=torch.uint8),'wrist_images':None,'states':torch.zeros((1,14)),'task_descriptions':['a']}
+    def original(**kwargs):model.replays+=3
+    actions,_=ext._run_and_discard(policy,'action',obs,original,{})
+    assert not actions.any()
+    row=json.loads(next(tmp_path.glob('pair-policy-*.jsonl')).read_text())
+    assert row['graph_before']['replays']==0 and row['graph_after']['replays']==3

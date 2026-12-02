@@ -1,4 +1,4 @@
-import os,time,json,datetime,torch,hashlib,numpy as np
+import os,time,json,datetime,torch,hashlib,numpy as np,sys
 from pathlib import Path
 
 def _input_hash(env_obs):
@@ -14,15 +14,29 @@ def _input_hash(env_obs):
 def _run_and_discard(policy,method,env_obs,original,kwargs):
  digest=_input_hash(env_obs);arm=os.environ['PAIR_ARM']
  torch.cuda.synchronize();start=time.monotonic()
- if arm=='real':original(env_obs=env_obs,**kwargs)
+ before=None;after=None
+ if arm=='graph':
+  method_stats=getattr(policy.dm05,'native_decode_graph_stats',None)
+  if not callable(method_stats):raise RuntimeError('sampled model Graph stats unavailable')
+  before=method_stats()
+ if arm in ('real','graph'):original(env_obs=env_obs,**kwargs)
  torch.cuda.synchronize();elapsed=time.monotonic()-start
+ if arm=='graph':after=method_stats()
  with (Path(os.environ['MOCK_OUTPUT'])/f'pair-policy-{os.getpid()}.jsonl').open('a') as stream:
-  stream.write(json.dumps({'method':method,'input_hash':digest,'seconds':elapsed,'batch':len(env_obs['states'])})+'\n')
+  stream.write(json.dumps({'method':method,'input_hash':digest,'seconds':elapsed,'batch':len(env_obs['states']),'graph_before':before,'graph_after':after})+'\n')
  b=len(env_obs['states'])
  if method=='value':return torch.zeros((b,2561))
  return torch.zeros((b,50,14),dtype=torch.float32),{'prev_logprobs':torch.zeros((b,50,14)),'prev_values':torch.zeros((b,2561)),'forward_inputs':{'mock':torch.zeros((b,1))}}
 
 def register():
+ if os.environ.get('PAIR_ARM')=='graph' and os.environ.get('GROUP_NAME')=='RolloutGroup':
+  root=Path(os.environ['GRAPH_DEXBOTIC_ROOT']).resolve()
+  if any(x=='dexbotic' or x.startswith('dexbotic.') for x in sys.modules):raise RuntimeError('dexbotic already imported before rollout model source selection')
+  sys.path.insert(0,str(root))
+  import importlib
+  actual=importlib.import_module('dexbotic.rl.pi05.register').__file__
+  if not Path(actual).resolve().is_relative_to(root):raise RuntimeError('wrong rollout dexbotic source')
+  with (Path(os.environ['MOCK_OUTPUT'])/f'graph-import-{os.getpid()}.json').open('w') as stream:json.dump({'group':os.environ['GROUP_NAME'],'dexbotic_register':actual},stream)
  from ablation_ext import register as original
  original()
  from rlinf.models import register_model

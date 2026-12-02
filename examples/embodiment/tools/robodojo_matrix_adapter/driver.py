@@ -22,7 +22,10 @@ with open_dict(cfg):
  configure_workload(cfg,int(os.environ['MATRIX_WORLDS']),int(os.environ['MATRIX_LANES']),reset_concurrency)
  if cfg.env.train.total_num_envs != int(os.environ['MATRIX_TOTAL_ENVS']):raise ValueError('total environment count disagrees with matrix case')
  cfg=isolate_outputs(cfg,p)
- if os.environ.get('PAIR_ARM') not in ('real','mock'):raise ValueError('PAIR_ARM must be real or mock')
+ if os.environ.get('PAIR_ARM') not in ('real','mock','graph'):raise ValueError('PAIR_ARM must be real, mock or graph')
+ if os.environ['PAIR_ARM']=='graph':
+  cfg.rollout.model.inference_optimizations={'enabled':True,'native_decode_graph':True,'delimiter_ids_cache':True,'blocked_index_reuse':True}
+  if cfg.rollout.model.refresh8.native_decode_cuda_graph or not cfg.rollout.model.refresh8.cot_token_ppo:raise ValueError('Graph arm requires sampled CoT and refresh8 graph disabled')
  cfg.env.train.task_config.random=False
  cfg.env.train.seeds_path=os.environ['PAIR_SEEDS_PATH']
  cfg.env.train.use_fixed_reset_state_ids=True
@@ -64,6 +67,12 @@ try:
  for entry in topology:
   for world in entry['stages'][0]:
    if gpu_by_pid.get(world['pid'],set()) != {rank_gpu[entry['rank']]}:raise RuntimeError(f'world GPU does not match policy rank: {entry} {gpu_by_pid.get(world["pid"])}')
+ if os.environ['PAIR_ARM']=='graph':
+  for item in ranks:
+   policy_log=p/f"pair-policy-{item['pid']}.jsonl";import_log=p/f"graph-import-{item['pid']}.json"
+   rows=[json.loads(line) for line in policy_log.read_text().splitlines()]
+   stats=[row['graph_after'] for row in rows if row['graph_after'] is not None]
+   if not import_log.is_file() or not stats or stats[-1].get('replays',0)<=0:raise RuntimeError(f"rank {item['rank']} did not use sampled native Graph")
  (p/'resident.json').write_text(json.dumps({'ranks':ranks},indent=2))
  records=[json.loads(line) for path in p.glob('chunk-*.jsonl') for line in path.read_text().splitlines()]
  expected=8*48
