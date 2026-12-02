@@ -68,4 +68,12 @@ fi
 nvidia-smi --query-gpu=timestamp,uuid,memory.used,utilization.gpu --format=csv -l 5 > "$MATRIX_OUTPUT/gpu-samples.csv" &
 monitor_pid=$!
 trap 'kill "$monitor_pid" 2>/dev/null || true; wait "$monitor_pid" 2>/dev/null || true' EXIT
-"$MATRIX_PYTHON" "$adapter/sft80000_driver.py"
+export PYTHONFAULTHANDLER=1
+driver_exit=0
+"$MATRIX_PYTHON" -X faulthandler "$adapter/sft80000_driver.py" || driver_exit=$?
+audit_exit=0
+"$MATRIX_PYTHON" "$adapter/collect_driver_exit.py" "$MATRIX_OUTPUT" "$RAY_TMPDIR" "$driver_exit" || audit_exit=$?
+if (( driver_exit != 0 )); then
+  exit "$driver_exit"
+fi
+exit "$audit_exit"

@@ -3,7 +3,8 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import threading
+import atexit
+from datetime import datetime, timedelta, timezone
 import time
 
 import ray
@@ -12,6 +13,7 @@ from sft80000_ext import register
 from matrix_contract import parse_gpu_map, validate_import_source, validate_topology
 from sft80000_config import configure
 from action_provenance import verify_action_transport
+from actor_channel_sink import close_sink, start_sink
 
 register()
 import rlinf
@@ -21,6 +23,16 @@ from rlinf.scheduler import Cluster, Channel
 from rlinf.utils.placement import HybridComponentPlacement
 from rlinf.workers.env.env_worker import EnvWorker
 from rlinf.workers.rollout.hf.huggingface_worker import MultiStepRolloutWorker
+
+
+def record_teardown(event, **details):
+    path = Path(os.environ["MOCK_OUTPUT"]) / "teardown-events.jsonl"
+    row = {"event": event, "pid": os.getpid(),
+           "time_utc8": datetime.now(timezone(timedelta(hours=8))).isoformat(), **details}
+    with path.open("a") as stream:
+        stream.write(json.dumps(row) + "\n")
+        stream.flush()
+        os.fsync(stream.fileno())
 
 
 def run():
@@ -53,16 +65,8 @@ def run():
     env = EnvWorker.create_group(cfg).launch(cluster, name=cfg.env.group_name,
                                             placement_strategy=placement.get_strategy("env"))
     actor_chan, env_chan, roll_chan = (Channel.create(name) for name in ("SftSink", "Env", "Rollout"))
-    counts, errors, stop = {}, [], threading.Event()
-    def drain():
-        while not stop.is_set():
-            try:
-                name = type(actor_chan.get()).__name__
-                counts[name] = counts.get(name, 0) + 1
-            except Exception as exc:
-                errors.append(repr(exc))
-                break
-    threading.Thread(target=drain, daemon=True).start()
+    counts, errors = {}, []
+    sink = start_sink(actor_chan, counts, errors)
     started = time.monotonic()
     guard = None
     try:
@@ -184,11 +188,23 @@ def run():
                     for item in group.worker_info_list:
                         ray.kill(item.worker, no_restart=True)
             else:
-                env.sft_close().wait()
+                record_teardown("sft_close_start")
+                closed = env.sft_close().wait()
+                record_teardown("sft_close_return", closed=closed)
+                if not closed or not all(value is True for value in closed):
+                    raise RuntimeError(f"environment close did not succeed: {closed}")
         finally:
-            stop.set()
-            ray.shutdown()
+            try:
+                record_teardown("sink_close_start")
+                close_sink(actor_chan, sink, errors)
+                record_teardown("sink_joined", counts=counts)
+            finally:
+                record_teardown("ray_shutdown_start")
+                ray.shutdown()
+                record_teardown("ray_shutdown_return")
 
 
 if __name__ == "__main__":
+    atexit.register(record_teardown, "driver_atexit")
     run()
+    record_teardown("driver_return")
