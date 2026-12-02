@@ -198,9 +198,10 @@ def register():
         original_init = EnvWorker.init_worker
         def gated_setup(self, *args, **kwargs):
             if os.environ.get("SFT80000_STAGGER_INIT") == "1":
-                from staggered_init import wait_for_grant
+                from staggered_init import grant_wait_timeout, wait_for_grant
+                rank_timeout_s = int(os.environ.get("SFT80000_RANK_INIT_TIMEOUT_S", "3600"))
                 wait_for_grant(os.environ["MOCK_OUTPUT"], self._rank,
-                               timeout_s=int(os.environ.get("SFT80000_RANK_INIT_TIMEOUT_S", "3600")))
+                               timeout_s=grant_wait_timeout(rank_timeout_s))
             return original_setup(self, *args, **kwargs)
         def gated_init(self):
             result = original_init(self)

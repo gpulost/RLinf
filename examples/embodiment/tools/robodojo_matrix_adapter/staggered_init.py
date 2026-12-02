@@ -43,6 +43,13 @@ class CgroupGuard:
         return row
 
 
+def grant_wait_timeout(rank_timeout_s, rank_count=8):
+    """Budget for waiting in the queue, separate from each rank's own setup."""
+    if rank_timeout_s <= 0 or rank_count <= 0:
+        raise ValueError("rank timeout and count must be positive")
+    return rank_timeout_s * rank_count + 300
+
+
 def wait_for_grant(output, rank, *, timeout_s=3600):
     gates = Path(output) / "init-gates"
     deadline = time.monotonic() + timeout_s
