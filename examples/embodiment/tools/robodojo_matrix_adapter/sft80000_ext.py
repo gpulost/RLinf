@@ -133,6 +133,18 @@ def build_policy(cfg, torch_dtype=None):
             # Actual actions are retained; no synthetic PPO values or logprobs.
             return actions, {"forward_inputs": {"action": actions}}
 
+    policy_seed = os.environ.get("SFT80000_POLICY_SEED")
+    if policy_seed is not None:
+        import random
+        rank = int(os.environ.get("RANK", "-1"))
+        base = int(policy_seed)
+        if rank < 0 or not 0 <= base + rank < 2**32:
+            raise ValueError("policy seed must fit uint32 and require a valid RLinf rank")
+        random.seed(base + rank)
+        np.random.seed(base + rank)
+        torch.manual_seed(base + rank)
+        metadata["policy_seed"] = base + rank
+        metadata["policy_seed_base"] = base
     return PolicyAdapter()
 
 
@@ -165,10 +177,15 @@ def register():
                 raise RuntimeError("missing actual executed action mask")
             if not hasattr(self, "_sft_episode_indices"):
                 self._sft_episode_indices = [0] * int(actions.shape[0])
+            lanes = lane_outcomes(terminated, truncated, info, self._sft_episode_indices, require_complete=True)
+            if self.task_name == "general_pickup" and any(
+                lane.get("layout_id") is None or lane.get("sim_seed") is None for lane in lanes
+            ):
+                raise ValueError("general_pickup requires runtime layout_id and sim_seed for every lane")
             row = {"pid": os.getpid(), "requested_lanes": int(actions.shape[0]), "horizon": int(actions.shape[1]),
                    "executed": int(mask.sum().item()), "executed_per_lane": mask.sum(dim=1).tolist(),
                    "seconds": time.monotonic() - start,
-                   "lanes": lane_outcomes(terminated, truncated, info, self._sft_episode_indices, require_complete=True),
+                   "lanes": lanes,
                    "actions": action_fingerprints(actions), "action_batch_sha256": batch_fingerprint(actions)}
             with (Path(os.environ["MOCK_OUTPUT"]) / f"chunk-{os.getpid()}.jsonl").open("a") as stream:
                 stream.write(json.dumps(row) + "\n")

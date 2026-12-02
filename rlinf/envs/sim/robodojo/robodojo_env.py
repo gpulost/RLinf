@@ -263,6 +263,24 @@ def state_action_permutations(action_order: str, action_dims):
     return native_to_model, model_to_native
 
 
+def task_config_for_instance(task_config, seed_offset: int, num_envs: int) -> dict:
+    """Assign globally stable lane offsets only when an explicit RNG seed is set.
+
+    EnvWorker's offset is rank * pipeline stages + stage. This assumes equal
+    lane counts per stage, as in the one-stage fixed topology benchmark.
+    """
+    config = OmegaConf.to_container(task_config, resolve=True)
+    if config.get("layout_rng_seed") is not None:
+        seed = config["layout_rng_seed"]
+        base_offset = config.get("layout_rng_lane_offset", 0)
+        if type(seed) is not int or seed < 0 or type(base_offset) is not int or base_offset < 0:
+            raise ValueError("layout RNG seed and base lane offset must be nonnegative integers")
+        if seed_offset < 0 or num_envs <= 0:
+            raise ValueError("seed offset and environment count are invalid")
+        config["layout_rng_lane_offset"] = base_offset + seed_offset * num_envs
+    return config
+
+
 class RoboDojoEnv(gym.Env):
     """Own a runtime bridge and expose RoboTwin-style rollout operations.
 
@@ -393,7 +411,7 @@ class RoboDojoEnv(gym.Env):
             ),
             runtime_env={"env_vars": env_vars},
         ).remote(
-            OmegaConf.to_container(self.cfg.task_config, resolve=True),
+            task_config_for_instance(self.cfg.task_config, self.seed_offset, self.num_envs),
             self.num_envs,
             self.reset_state_ids.tolist(),
         )
