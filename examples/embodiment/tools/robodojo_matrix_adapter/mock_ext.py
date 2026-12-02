@@ -60,6 +60,9 @@ def register():
  import types
  def builder(cfg,torch_dtype=None):
   policy=actual_builder(cfg,torch_dtype=torch_dtype)
+  if os.environ.get('PAIR_ARM') is not None:
+   from pair_provenance import write_for_policy
+   write_for_policy(policy,cfg)
   action=policy.predict_action_batch;value=policy.predict_value_batch
   def predict(self,env_obs,**kwargs):return _run_and_discard(self,'action',env_obs,action,kwargs)
   def bootstrap(self,env_obs,**kwargs):return _run_and_discard(self,'value',env_obs,value,kwargs)

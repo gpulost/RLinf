@@ -59,6 +59,12 @@ try:
  for entry in topology:
   for world in entry['stages'][0]:
    if gpu_by_pid.get(world['pid'],set()) != {rank_gpu[entry['rank']]}:raise RuntimeError(f'world GPU does not match policy rank: {entry} {gpu_by_pid.get(world["pid"])}')
+ if pair_arm is not None:
+  for item in ranks:
+   provenance_file=p/f"pair-provenance-{item['pid']}.json"
+   provenance=json.loads(provenance_file.read_text())
+   if provenance.get('pid')!=item['pid'] or provenance.get('pair_arm')!=pair_arm or provenance.get('group')!='RolloutGroup':
+    raise RuntimeError(f"rank {item['rank']} has invalid runtime provenance")
  if pair_arm == "graph":
   for item in ranks:
    policy_log=p/f"pair-policy-{item['pid']}.jsonl";import_log=p/f"graph-import-{item['pid']}.json"
