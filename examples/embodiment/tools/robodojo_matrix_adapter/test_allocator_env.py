@@ -1,3 +1,5 @@
+# Copyright 2026 The RLinf Authors.
+
 """Exercise the sourced launcher contract through actual child process execs."""
 import os
 import shlex
