@@ -52,6 +52,8 @@ in order after the existing collective barrier and records actual cgroup-v2
 `cgroup-admission.jsonl`. It stops and cleans up owned workers if actual cgroup
 usage reaches `SFT80000_CGROUP_MAX_RATIO` (default 0.95); it does not reject
 based on projected RSS. Each rank has a finite initialization deadline, default
-3600 seconds (`SFT80000_RANK_INIT_TIMEOUT_S`). It also checks memory during
+3600 seconds (`SFT80000_RANK_INIT_TIMEOUT_S`). A rank waiting for its grant
+has a separate budget of eight times the rank deadline plus 300 seconds, so
+later ranks are not timed out while earlier ranks initialize. It also checks memory during
 rollout. Initialization time includes serial rank setup; rollout timing starts
 after all environments are ready. Use the same guard for both comparisons.

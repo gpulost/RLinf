@@ -256,3 +256,11 @@ def test_staggered_initialization_grants_one_rank_at_a_time(tmp_path):
     run_staggered_init(tmp_path,Handle(),2,guard,rank_timeout_s=15)
     worker.join()
     assert (tmp_path/"init-gates/ready-1").exists()
+
+
+def test_grant_wait_budget_covers_all_prior_rank_deadlines():
+    from staggered_init import grant_wait_timeout
+    assert grant_wait_timeout(3600) == 8 * 3600 + 300
+    assert grant_wait_timeout(15, rank_count=2) == 330
+    with pytest.raises(ValueError):
+        grant_wait_timeout(0)
