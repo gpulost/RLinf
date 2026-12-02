@@ -22,6 +22,11 @@ class TestOneStageMatrix(unittest.TestCase):
                 self.assertEqual(cfg.rollout.pipeline_stage_num, 1)
                 self.assertEqual(cfg.env.train.task_config.shared_world_lanes_per_world, lanes)
                 self.assertEqual(cfg.env.train.total_num_envs, 8 * worlds * lanes)
+    def test_optional_reset_concurrency_is_explicit(self):
+        cfg = SimpleNamespace(env=SimpleNamespace(train=SimpleNamespace(task_config=SimpleNamespace())), rollout=SimpleNamespace())
+        contract.configure_workload(cfg,4,4,1)
+        self.assertEqual(cfg.env.train.task_config.shared_world_reset_concurrency,1)
+        with self.assertRaises(ValueError):contract.configure_workload(cfg,4,4,0)
     def test_topology_rejects_inaccurate_worlds_lanes_stages_and_duplicate_pids(self):
         ranks = [{'rank':r, 'stage_count':1, 'stages':[[{'pid':100+r*4+w,'lanes':8} for w in range(4)]]} for r in range(8)]
         contract.validate_topology(ranks,4,8)
