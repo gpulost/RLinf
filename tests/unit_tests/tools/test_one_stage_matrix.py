@@ -36,6 +36,10 @@ class TestOneStageMatrix(unittest.TestCase):
             with self.assertRaises(ValueError):contract.validate_topology(bad,4,8)
 
 
+    def test_gpu_map_detects_multi_device_and_deduplicates(self):
+        self.assertEqual(contract.parse_gpu_map('42, GPU-a\n42, GPU-a\n43, GPU-b\n'),{42:{'GPU-a'},43:{'GPU-b'}})
+        with self.assertRaises(ValueError):contract.parse_gpu_map('42, GPU-a\n42, GPU-b\n')
+        with self.assertRaises(ValueError):contract.parse_gpu_map('invalid')
     def test_import_sources_fail_closed(self):
         contract.validate_import_source('runtime','/tmp/source/pkg/__init__.py','/tmp/source')
         with self.assertRaises(RuntimeError):contract.validate_import_source('runtime','/tmp/other/pkg.py','/tmp/source')
