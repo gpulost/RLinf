@@ -217,3 +217,42 @@ def test_general_pickup_short_terminal_prefix_preserves_episode_and_seed(monkeyp
     assert result[0]["episode_len"]==142 and result[0]["success_once"] is True
     assert result[0]["layout_id"]==5 and result[0]["sim_seed"]==123
     assert reset_calls==[[0]] and int(env.elapsed_steps[0])==0 and episodes==[1]
+
+
+def test_cgroup_guard_checks_observed_usage_and_preserves_event(tmp_path):
+    from staggered_init import CgroupGuard
+    cg=tmp_path/"cg";cg.mkdir()
+    (cg/"memory.max").write_text("1000\n"); (cg/"memory.current").write_text("500\n")
+    (cg/"memory.stat").write_text("anon 400\nfile 100\ninactive_file 30\n")
+    (cg/"memory.events").write_text("oom 0\noom_kill 0\n")
+    guard=CgroupGuard(tmp_path/"measure.jsonl",root=cg,limit_ratio=.95)
+    assert guard.sample("ready")["current_bytes"]==500
+    (cg/"memory.current").write_text("960\n")
+    with pytest.raises(MemoryError,match="actual cgroup usage"):
+        guard.sample("pressure",1)
+    import json
+    rows=[json.loads(s) for s in (tmp_path/"measure.jsonl").read_text().splitlines()]
+    assert rows[-1]["rank"]==1 and rows[-1]["current_bytes"]==960
+
+
+def test_staggered_initialization_grants_one_rank_at_a_time(tmp_path):
+    import threading, time
+    from staggered_init import CgroupGuard, run_staggered_init
+    cg=tmp_path/"cg";cg.mkdir()
+    (cg/"memory.max").write_text("1000\n"); (cg/"memory.current").write_text("500\n")
+    (cg/"memory.stat").write_text("anon 400\n"); (cg/"memory.events").write_text("oom 0\n")
+    guard=CgroupGuard(tmp_path/"measure.jsonl",root=cg)
+    class Handle:
+        def done(self): return False
+        def wait(self): return None
+    def fake_workers():
+        gates=tmp_path/"init-gates"
+        while not (gates/"grant-0").exists(): time.sleep(.01)
+        assert not (gates/"grant-1").exists()
+        (gates/"ready-0").write_text("ok")
+        while not (gates/"grant-1").exists(): time.sleep(.01)
+        (gates/"ready-1").write_text("ok")
+    worker=threading.Thread(target=fake_workers);worker.start()
+    run_staggered_init(tmp_path,Handle(),2,guard,rank_timeout_s=15)
+    worker.join()
+    assert (tmp_path/"init-gates/ready-1").exists()
