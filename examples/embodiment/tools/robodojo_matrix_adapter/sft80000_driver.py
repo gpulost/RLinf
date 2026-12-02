@@ -28,6 +28,7 @@ def run():
     validate_import_source("rlinf", rlinf.__file__, os.environ["MATRIX_RLINF_ROOT"])
     validate_import_source("robodojo_runtime", robodojo_runtime.__file__, os.environ["MATRIX_RUNTIME_ROOT"])
     smoke = os.environ.get("SFT80000_SMOKE") == "1"
+    multinode = os.environ.get("SFT80000_MULTINODE") == "1"
     smoke_lanes = int(os.environ.get("SFT80000_SMOKE_LANES", "2"))
     smoke_decisions = int(os.environ.get("SFT80000_SMOKE_DECISIONS", "2"))
     smoke_worlds = int(os.environ.get("SFT80000_SMOKE_WORLDS", "1"))
@@ -35,6 +36,18 @@ def run():
     reset_value = os.environ.get("SFT80000_RESET_CONCURRENCY")
     reset_concurrency = int(reset_value) if reset_value else None
     task_name = os.environ.get("SFT80000_TASK", "put_bottles_into_dustbin")
+    reports = []
+    if multinode:
+        if os.environ.get("SFT80000_STAGGER_INIT") != "1":
+            raise ValueError("two-node mode requires both node memory guards")
+        reports = [json.loads(Path(os.environ[key]).read_text())
+                   for key in ("SFT80000_NODE0_REPORT", "SFT80000_NODE1_REPORT")]
+        roots = {"rlinf": os.environ["MATRIX_RLINF_ROOT"], "runtime": os.environ["MATRIX_RUNTIME_ROOT"],
+                 "model": os.environ["SFT80000_MODEL_SOURCE"]}
+        commits = {key: subprocess.check_output(["git", "-C", path, "rev-parse", "HEAD"], text=True).strip()
+                   for key, path in roots.items()}
+        if any(report.get("source_commits") != commits for report in reports):
+            raise RuntimeError("preflight sources differ from current checkouts")
     layout_seed = int(os.environ["SFT80000_LAYOUT_RNG_SEED"]) if task_name == "general_pickup" else None
     if task_name == "general_pickup":
         if "SFT80000_POLICY_SEED" not in os.environ:
@@ -44,7 +57,7 @@ def run():
                           policy_seed=int(os.environ["SFT80000_POLICY_SEED"]),
                           output=output / "workload.json")
     cfg = OmegaConf.load(os.environ["MATRIX_CONFIG_PATH"])
-    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke, lanes_per_world=lanes_per_world, reset_concurrency=reset_concurrency, task_name=task_name, layout_rng_seed=layout_seed, smoke_lanes=smoke_lanes, smoke_decisions=smoke_decisions, smoke_worlds=smoke_worlds, allow_full_probe=os.environ.get("SFT80000_ALLOW_FULL_PROBE") == "1"))
+    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke, lanes_per_world=lanes_per_world, reset_concurrency=reset_concurrency, task_name=task_name, layout_rng_seed=layout_seed, smoke_lanes=smoke_lanes, smoke_decisions=smoke_decisions, smoke_worlds=smoke_worlds, allow_full_probe=os.environ.get("SFT80000_ALLOW_FULL_PROBE") == "1", multinode=multinode))
     (output / "resolved-config.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
     cluster = Cluster(cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path)
     placement = HybridComponentPlacement(cfg, cluster)
@@ -67,15 +80,23 @@ def run():
     guard = None
     try:
         stagger = os.environ.get("SFT80000_STAGGER_INIT") == "1"
-        guard = None
         if stagger:
             if smoke or task_name != "general_pickup":
                 raise ValueError("staggered initialization is for the full general_pickup workload")
             from staggered_init import CgroupGuard, run_staggered_init
-            guard = CgroupGuard(output / "cgroup-admission.jsonl",
-                                limit_ratio=float(os.environ.get("SFT80000_CGROUP_MAX_RATIO", "0.95")))
+            ratio = float(os.environ.get("SFT80000_CGROUP_MAX_RATIO", "0.95"))
+            if multinode:
+                from multinode_support import RayNodeGuards
+                guard = RayNodeGuards(output, limit_ratio=ratio)
+            else:
+                guard = CgroupGuard(output / "cgroup-admission.jsonl", limit_ratio=ratio)
             guard.sample("before-model-load")
-            rollout.init_worker().wait()
+            models = rollout.init_worker()
+            if multinode:
+                while not models.done():
+                    guard.sample("loading-models")
+                    time.sleep(2)
+            models.wait()
             guard.sample("after-model-load")
             handle = env.init_worker()
             run_staggered_init(output, handle, 8, guard,
@@ -92,11 +113,16 @@ def run():
                     or len({world["pid"] for world in topology[0]["stages"][0]}) != smoke_worlds):
                 raise RuntimeError(f"wrong smoke topology: {topology}")
         else:
-            validate_topology(topology, 2, lanes_per_world)
+            validate_topology(topology, 2, lanes_per_world, multinode=multinode)
         if task_name == "general_pickup":
             from general_pickup_workload import validate_native_worlds
             validate_native_worlds(topology)
         (output / "topology.json").write_text(json.dumps(topology, indent=2))
+        if multinode:
+            from multinode_support import validate_gpu_bindings, validate_report_gpus, validate_world_settings
+            validate_gpu_bindings(residents, topology)
+            validate_report_gpus(residents, reports)
+            validate_world_settings(topology)
         ready = time.monotonic()
         env.set_global_step(0).wait(); rollout.set_global_step(0).wait()
         step_start = time.monotonic()
@@ -106,7 +132,7 @@ def run():
             while not (e.done() and r.done()):
                 try:
                     guard.sample("rollout")
-                except MemoryError:
+                except Exception:
                     (output / "init-gates" / "abort").write_text("memory pressure\n")
                     raise
                 time.sleep(2)
@@ -115,9 +141,11 @@ def run():
         after = rollout.sft_resident().wait()
         if env.sft_topology().wait() != topology:
             raise RuntimeError("runtime topology changed during rollout")
-        gpu_output = subprocess.check_output(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid",
-                                               "--format=csv,noheader,nounits"], text=True)
-        gpu_by_pid = parse_gpu_map(gpu_output)
+        gpu_by_pid = {}
+        if not multinode:
+            gpu_output = subprocess.check_output(["nvidia-smi", "--query-compute-apps=pid,gpu_uuid",
+                                                   "--format=csv,noheader,nounits"], text=True)
+            gpu_by_pid = parse_gpu_map(gpu_output)
         starts = {item["rank"]: item for item in residents}
         rank_gpu = {}
         for item in after:
@@ -127,17 +155,24 @@ def run():
                 raise RuntimeError("policy residency or stage changed")
             if not params or any(not key.startswith("cuda") for key in params) or sum(params.values()) <= 0:
                 raise RuntimeError(f"policy weights are not CUDA resident: {params}")
-            uuids = gpu_by_pid.get(item["pid"], set())
+            if multinode and (item.get("node_rank") != before.get("node_rank") or item.get("gpu_uuids") != before.get("gpu_uuids")):
+                raise RuntimeError("policy node or GPU changed")
+            uuids = set(item.get("gpu_uuids", [])) if multinode else gpu_by_pid.get(item["pid"], set())
             if len(uuids) != 1:
                 raise RuntimeError("policy process does not occupy exactly one GPU")
             rank_gpu[item["rank"]] = next(iter(uuids))
         expected_ranks = 1 if smoke else 8
         if set(rank_gpu) != set(range(expected_ranks)) or len(set(rank_gpu.values())) != expected_ranks:
             raise RuntimeError("expected one real model per GPU")
-        for rank in topology:
-            for world in rank["stages"][0]:
-                if gpu_by_pid.get(world["pid"], set()) != {rank_gpu[rank["rank"]]}:
-                    raise RuntimeError("world and policy are on different GPUs")
+        if multinode:
+            if validate_gpu_bindings(after, topology) != rank_gpu:
+                raise RuntimeError("node-local GPU binding validation disagreed")
+            validate_report_gpus(after, reports)
+        else:
+            for rank in topology:
+                for world in rank["stages"][0]:
+                    if gpu_by_pid.get(world["pid"], set()) != {rank_gpu[rank["rank"]]}:
+                        raise RuntimeError("world and policy are on different GPUs")
         (output / "residency.json").write_text(json.dumps({"start": residents, "end": after}, indent=2))
         rows = [json.loads(line) for path in output.glob("chunk-*.jsonl") for line in path.read_text().splitlines()]
         policy_rows = [json.loads(line) for path in output.glob("sft-policy-*.jsonl") for line in path.read_text().splitlines()]
@@ -178,11 +213,15 @@ def run():
         (output / "result.json").write_text(json.dumps(summary, indent=2))
     finally:
         try:
-            if guard is not None and (output / "init-gates" / "abort").exists():
-                # These are the workers created by this local RLinf group only.
-                for group in (env, rollout):
-                    for item in group.worker_info_list:
-                        ray.kill(item.worker, no_restart=True)
+            aborted = guard is not None and (output / "init-gates" / "abort").exists()
+            if multinode or aborted:
+                try:
+                    if multinode and (output / "result.json").exists():
+                        env.sft_close().wait()
+                finally:
+                    for group in (env, rollout):
+                        for item in group.worker_info_list:
+                            ray.kill(item.worker, no_restart=True)
             else:
                 env.sft_close().wait()
         finally:

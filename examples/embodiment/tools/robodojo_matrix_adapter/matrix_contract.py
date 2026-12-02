@@ -75,22 +75,29 @@ def configure_w1_gripper_width(cfg, width):
     cfg.env.train.w1_gripper_width_m = float(width)
 
 
-def validate_topology(ranks, worlds, lanes):
+def validate_topology(ranks, worlds, lanes, *, multinode=False):
     if len(ranks) != 8 or {r['rank'] for r in ranks} != set(range(8)):
         raise ValueError('expected exactly eight distinct environment ranks')
     pids = []
+    nodes = []
     for rank in ranks:
         if rank['stage_count'] != 1 or len(rank['stages']) != 1:
             raise ValueError(f"rank {rank['rank']}: expected exactly one stage")
         stage = rank['stages'][0]
+        node = rank.get('node_rank') if multinode else None
+        if multinode and node not in (0, 1):
+            raise ValueError('two-node topology requires node ranks 0 or 1')
+        nodes.append(node)
         if len(stage) != worlds:
             raise ValueError(f"rank {rank['rank']}: wrong actual world count")
         for world in stage:
             if type(world['pid']) is not int or world['pid'] <= 0 or world['lanes'] != lanes:
                 raise ValueError(f"rank {rank['rank']}: invalid world identity or lane count")
-            pids.append(world['pid'])
+            pids.append((node, world['pid']))
     if len(set(pids)) != len(pids):
-        raise ValueError('world process identities must be unique across ranks')
+        raise ValueError('world process identities must be unique within a node')
+    if multinode and (nodes.count(0) != 4 or nodes.count(1) != 4):
+        raise ValueError('two-node topology requires four ranks on each node')
 
 
 def configure_workload(cfg, worlds, lanes, reset_concurrency=None):

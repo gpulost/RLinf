@@ -131,7 +131,10 @@ def build_policy(cfg, torch_dtype=None):
             row = {"method": "action", "batch": len(output), "inference_batch_size": batch_size, "seconds": time.monotonic() - start,
                    "actions": action_fingerprints(actions), "action_batch_sha256": batch_fingerprint(actions),
                    "graph_stats": stats_fn() if callable(stats_fn) else None}
-            path = Path(os.environ["MOCK_OUTPUT"]) / f"sft-policy-{os.getpid()}.jsonl"
+            from multinode_support import enabled, node_rank, process_tag
+            if enabled():
+                row.update(node_rank=node_rank(), global_rank=int(os.environ["RANK"]))
+            path = Path(os.environ["MOCK_OUTPUT"]) / f"sft-policy-{process_tag()}.jsonl"
             with path.open("a") as stream:
                 stream.write(json.dumps(row, default=str) + "\n")
             # Actual actions are retained; no synthetic PPO values or logprobs.
@@ -162,9 +165,13 @@ def register():
             parameters = {}
             for p in self.hf_model.parameters():
                 parameters[str(p.device)] = parameters.get(str(p.device), 0) + p.numel() * p.element_size()
-            return {"rank": self._rank, "pid": os.getpid(), "stage_count": self.num_pipeline_stages,
-                    "parameter_bytes_by_device": parameters, "allocated": torch.cuda.memory_allocated(),
-                    "metadata": self.hf_model.model_metadata}
+            row = {"rank": self._rank, "pid": os.getpid(), "stage_count": self.num_pipeline_stages,
+                   "parameter_bytes_by_device": parameters, "allocated": torch.cuda.memory_allocated(),
+                   "metadata": self.hf_model.model_metadata}
+            from multinode_support import enabled, local_gpu_map, node_rank
+            if enabled():
+                row.update(node_rank=node_rank(), gpu_uuids=sorted(local_gpu_map().get(os.getpid(), set())))
+            return row
         MultiStepRolloutWorker.sft_resident = resident
     from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv
     if not getattr(RoboDojoEnv, "_sft_metrics_installed", False):
@@ -191,7 +198,10 @@ def register():
                    "seconds": time.monotonic() - start,
                    "lanes": lanes,
                    "actions": action_fingerprints(actions), "action_batch_sha256": batch_fingerprint(actions)}
-            with (Path(os.environ["MOCK_OUTPUT"]) / f"chunk-{os.getpid()}.jsonl").open("a") as stream:
+            from multinode_support import enabled, node_rank, process_tag
+            if enabled():
+                row.update(node_rank=node_rank(), global_rank=int(os.environ["RANK"]))
+            with (Path(os.environ["MOCK_OUTPUT"]) / f"chunk-{process_tag()}.jsonl").open("a") as stream:
                 stream.write(json.dumps(row) + "\n")
             return result
         RoboDojoEnv.chunk_step = timed
@@ -208,6 +218,12 @@ def register():
                                timeout_s=grant_wait_timeout(rank_timeout_s))
             return original_setup(self, *args, **kwargs)
         def gated_init(self):
+            from multinode_support import enabled, node_rank
+            cache_audit = os.environ.get("ROBODOJO_PHYSX_CACHE_AUDIT_DIR")
+            if enabled() and cache_audit:
+                directory = Path(cache_audit) / f"node-{node_rank()}"
+                directory.mkdir(parents=True, exist_ok=True)
+                os.environ["ROBODOJO_PHYSX_CACHE_AUDIT_DIR"] = str(directory)
             result = original_init(self)
             if os.environ.get("SFT80000_STAGGER_INIT") == "1":
                 from staggered_init import mark_rank_ready
@@ -230,6 +246,13 @@ def register():
             if process is None:
                 raise RuntimeError("missing RoboDojo process")
             stages.append(ray.get(process.world_topology.remote()))
-        return {"rank": self._rank, "stage_count": len(self.env_list), "stages": stages}
+        row = {"rank": self._rank, "stage_count": len(self.env_list), "stages": stages}
+        from multinode_support import enabled, local_gpu_map, node_rank
+        if enabled():
+            mapping = local_gpu_map()
+            pids = [world['pid'] for stage in stages for world in stage]
+            row.update(node_rank=node_rank(),
+                       local_gpu_by_pid={str(pid): sorted(mapping.get(pid, set())) for pid in pids})
+        return row
     EnvWorker.sft_close = close
     EnvWorker.sft_topology = topology

@@ -57,3 +57,23 @@ has a separate budget of eight times the rank deadline plus 300 seconds, so
 later ranks are not timed out while earlier ranks initialize. It also checks memory during
 rollout. Initialization time includes serial rank setup; rollout timing starts
 after all environments are ready. Use the same guard for both comparisons.
+
+
+## Two-node W2L16 deployment
+
+The experimental `SFT80000_MULTINODE=1` path uses a dedicated, already-started
+two-node Ray cluster with four registered GPUs per node. The externally managed
+Ray processes on **both** nodes need the same model, source, output and allocator
+environment before startup. Set `RLINF_NODE_RANK` separately on each node,
+`RAY_ADDRESS` to the head's explicit IPv4 address and port, and
+`RLINF_COMM_NET_DEVICES` to the non-loopback interface on each replica. GPU
+and CPU rank counts and preflight reports are verified again by actual workers.
+
+Run with eager B4, `SFT80000_STAGGER_INIT=1`, the measured per-node guard
+ratio, and a fresh private output path. Each World reports its actual settings
+for eight camera reads, candidate state-only mode, disabled prestart and arena
+limit 2. The driver checks physical GPU UUID and node-local PID bindings
+before rollout and at completion. Trace filenames include the node rank because
+PID namespaces on the two pods may overlap. A successful job includes matching
+policy/environment action rows and 48 batches per rank, plus independent
+provider, cgroup, GPU and process-cleanup receipts for both replicas.

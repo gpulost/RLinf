@@ -9,7 +9,8 @@ def save_policy_input(images, states, instructions, sequence):
         return None
     root=Path(os.environ['MOCK_OUTPUT']) / 'private-policy-inputs'
     root.mkdir(parents=True,exist_ok=True,mode=0o700)
-    path=root/f'input-{os.getpid()}-{sequence:05d}.npz'
+    from multinode_support import process_tag
+    path=root/f'input-{process_tag()}-{sequence:05d}.npz'
     # Synchronous write from owned snapshots avoids later producer buffer reuse.
     with path.open('xb') as stream:
         np.savez_compressed(stream,head=np.array(images[0],copy=True),

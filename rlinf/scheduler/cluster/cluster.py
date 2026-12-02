@@ -330,10 +330,12 @@ class Cluster:
             Cluster._prepare_ray_code_sync_runtime_env_fragment()
         )
 
+        from .readiness import ray_address, require_external_ray
+
         try:
             # First try to connect to an existing Ray cluster
             ray_init_kwargs: dict[str, Any] = {
-                "address": "auto",
+                "address": ray_address(),
                 "logging_level": Cluster.LOGGING_LEVEL,
                 "namespace": Cluster.NAMESPACE,
             }
@@ -348,7 +350,9 @@ class Cluster:
                     Cluster.get_full_env_var_name(ClusterEnvVar.CODE_WORKING_DIR),
                 )
             ray.init(**ray_init_kwargs)
-        except ConnectionError:
+        except ConnectionError as error:
+            if require_external_ray():
+                raise RuntimeError("Could not connect to the required external Ray cluster") from error
             ray_init_kwargs = {
                 "logging_level": Cluster.LOGGING_LEVEL,
                 "namespace": Cluster.NAMESPACE,
@@ -371,11 +375,8 @@ class Cluster:
             self._num_nodes = len(Cluster.get_alive_nodes())
 
         # Wait for the cluster to be ready
-        while len(Cluster.get_alive_nodes()) < self._num_nodes:
-            self._logger.warning(
-                f"Waiting for {self._num_nodes} nodes to be ready, currently {len(Cluster.get_alive_nodes())} nodes available."
-            )
-            time.sleep(1)
+        from .readiness import wait_for_nodes
+        wait_for_nodes(Cluster.get_alive_nodes, self._num_nodes, self._logger)
 
         # Get node info
         self._node_probe = NodeProbe(self._num_nodes, self._cluster_cfg)
