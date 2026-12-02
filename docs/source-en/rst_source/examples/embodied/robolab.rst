@@ -144,6 +144,33 @@ Setup and Run
       When multiple RoboLab workers run in shared mode, each writes its
       native recordings under ``world-<rank>/`` in the configured output directory.
 
+      For one 16-lane training world on each of eight GPUs, use the following
+      overrides together. The 128 environments are the total across the eight
+      env workers. Each colocated rollout worker receives two batches of eight.
+
+      .. code-block:: yaml
+
+         cluster:
+           component_placement:
+             actor,env,rollout: 0-7
+         runner:
+           val_check_interval: -1
+         rollout:
+           pipeline_stage_num: 2
+         env:
+           train:
+             total_num_envs: 128
+             share_world_across_stages: true
+         actor:
+           global_batch_size: 128
+
+      To compare rollout time at a fixed number of policy decisions, keep the
+      episode limit and action chunk length fixed. With this recipe's 15-action
+      chunks and 300 steps per rollout, each of the 128 lanes requests 20 chunks.
+      For a comparison with 64 lanes, set ``env.train.total_num_envs`` to 64
+      and ``env.train.max_steps_per_rollout_epoch`` to 600. Both runs request
+      2,560 decisions per rollout epoch.
+
       Or run standalone evaluation on the default task (``BowlStackingLeftOnRightTask``, 10 episodes):
 
       .. code-block:: bash

@@ -135,6 +135,26 @@ RoboLab 是基于 Isaac Sim 的机器人操作 benchmark，包含 120 个任务�
 
       默认每个 stage 启动一个 Isaac Sim 实例。开启共享后，worker 收齐两个 stage 的动作，再推进全部 8 个环境，并向每个 stage 返回各自的 4 条结果。每个环境独立计算奖励、记录终止观测并重置。World 数量改变会影响初始状态的采样顺序，同一 seed 也可能得到不同的轨迹。评测时可单独开启 ``env.eval.share_world_across_stages`` 。多个 RoboLab worker 启用共享时，各自在输出目录的 ``world-<rank>/`` 子目录中保存原生录制文件。
 
+      如果使用 8 张 GPU 只跑训练，每卡运行一个有 16 个 lane 的 World，可以在同一份配方中设置以下字段。128 是所有 env worker 的环境总数，每卡上的 rollout worker 分两批推理，每批 8 个 lane。
+
+      .. code-block:: yaml
+
+         cluster:
+           component_placement:
+             actor,env,rollout: 0-7
+         runner:
+           val_check_interval: -1
+         rollout:
+           pipeline_stage_num: 2
+         env:
+           train:
+             total_num_envs: 128
+             share_world_across_stages: true
+         actor:
+           global_batch_size: 128
+
+      比较相同策略决策数下的 rollout 用时，要保持每个 episode 的步数上限和 action chunk 长度一致。这个配方每个 chunk 有 15 个动作，每个 lane 每轮运行 300 步，因此 128 个 lane 各请求 20 个 chunk。做 64 个 lane 的对照时，将 ``env.train.total_num_envs`` 设为 64，将 ``env.train.max_steps_per_rollout_epoch`` 设为 600。两组每轮都请求 2,560 次策略决策。
+
       或运行默认任务的独立评测（``BowlStackingLeftOnRightTask``，10 个回合）：
 
       .. code-block:: bash
