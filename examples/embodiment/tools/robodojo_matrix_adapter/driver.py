@@ -4,10 +4,13 @@ import ray
 from omegaconf import OmegaConf,open_dict
 from mock_ext import register
 from output_isolation import isolate_outputs
-from matrix_contract import configure_workload, validate_topology, SCHEMA
+from matrix_contract import configure_workload, validate_import_source, validate_topology, SCHEMA
 register()
 import rlinf,robodojo_runtime
-(Path(os.environ['MOCK_OUTPUT'])/'imports.json').write_text(json.dumps({'rlinf':rlinf.__file__,'robodojo_runtime':robodojo_runtime.__file__},indent=2))
+imports={'rlinf':rlinf.__file__,'robodojo_runtime':robodojo_runtime.__file__}
+for name,root_env in (('rlinf','MATRIX_RLINF_ROOT'),('robodojo_runtime','MATRIX_RUNTIME_ROOT')):
+ validate_import_source(name,imports[name],os.environ[root_env])
+(Path(os.environ['MOCK_OUTPUT'])/'imports.json').write_text(json.dumps(imports,indent=2))
 from rlinf.config import validate_cfg
 from rlinf.scheduler import Cluster,Channel
 from rlinf.utils.placement import HybridComponentPlacement

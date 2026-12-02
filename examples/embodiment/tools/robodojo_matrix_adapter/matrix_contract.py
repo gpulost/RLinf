@@ -27,3 +27,12 @@ def configure_workload(cfg, worlds, lanes):
     cfg.rollout.pipeline_stage_num = 1
     cfg.env.train.task_config.shared_world_lanes_per_world = lanes
     cfg.env.train.total_num_envs = 8 * worlds * lanes
+
+
+def validate_import_source(name, source, root):
+    from pathlib import Path
+    if not source:
+        raise RuntimeError(f'{name} has no import file')
+    source, root = Path(source).resolve(), Path(root).resolve()
+    if not source.is_relative_to(root):
+        raise RuntimeError(f'{name} import {source} is outside {root}')
