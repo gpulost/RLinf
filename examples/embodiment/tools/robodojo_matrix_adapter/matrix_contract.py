@@ -93,14 +93,14 @@ def validate_topology(ranks, worlds, lanes):
         raise ValueError('world process identities must be unique across ranks')
 
 
-def validate_camera_settings(ranks, extra_reads):
+def validate_camera_settings(ranks, extra_reads, *, prestart=False):
     """Audit the settings reported by every actual Isaac World process."""
     if type(extra_reads) is not int or not 0 <= extra_reads <= 8:
         raise ValueError('invalid required camera extra reads')
     for rank in ranks:
         for stage in rank['stages']:
             for world in stage:
-                if world.get('capture_extra_reads') != extra_reads or world.get('prestart_candidate') is not False:
+                if world.get('capture_extra_reads') != extra_reads or world.get('prestart_candidate') is not prestart:
                     raise ValueError(f"rank {rank['rank']}: unexpected World settings: {world}")
 
 
@@ -111,6 +111,15 @@ def validate_stateonly_candidate(ranks):
             for world in stage:
                 if world.get('candidate_state_only') is not True or world.get('malloc_arena_max', '') is not None:
                     raise ValueError(f"rank {rank['rank']}: unexpected candidate or allocator: {world}")
+
+
+def validate_gripper_snapshot(ranks):
+    """Require the actual live World controller to enable the snapshot."""
+    for rank in ranks:
+        for stage in rank['stages']:
+            for world in stage:
+                if world.get('gripper_snapshot') is not True:
+                    raise ValueError(f"rank {rank['rank']}: gripper snapshot not enabled: {world}")
 
 
 def configure_workload(cfg, worlds, lanes, reset_concurrency=None):

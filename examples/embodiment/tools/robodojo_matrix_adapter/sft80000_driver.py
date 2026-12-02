@@ -65,6 +65,7 @@ def run():
     threading.Thread(target=drain, daemon=True).start()
     started = time.monotonic()
     guard = None
+    gpu_guard_requested = "SFT80000_MAX_GPU_USED_RATIO" in os.environ
     try:
         stagger = os.environ.get("SFT80000_STAGGER_INIT") == "1"
         guard = None
@@ -74,6 +75,11 @@ def run():
             from staggered_init import CgroupGuard, run_staggered_init
             guard = CgroupGuard(output / "cgroup-admission.jsonl",
                                 limit_ratio=float(os.environ.get("SFT80000_CGROUP_MAX_RATIO", "0.95")))
+            if gpu_guard_requested:
+                from gpu_memory_guard import CombinedGuard, GpuMemoryGuard
+                gpu_guard = GpuMemoryGuard(output / "gpu-admission.jsonl",
+                    limit_ratio=float(os.environ["SFT80000_MAX_GPU_USED_RATIO"]))
+                guard = CombinedGuard(guard, gpu_guard)
             guard.sample("before-model-load")
             rollout.init_worker().wait()
             guard.sample("after-model-load")
@@ -99,10 +105,14 @@ def run():
         required_camera_reads = os.environ.get("SFT80000_REQUIRE_CAMERA_EXTRA_READS")
         if required_camera_reads is not None:
             from matrix_contract import validate_camera_settings
-            validate_camera_settings(topology, int(required_camera_reads))
+            validate_camera_settings(topology, int(required_camera_reads),
+                prestart=os.environ.get("SFT80000_REQUIRE_PRESTART") == "1")
         if os.environ.get("SFT80000_REQUIRE_CANDIDATE_STATE_ONLY") == "1":
             from matrix_contract import validate_stateonly_candidate
             validate_stateonly_candidate(topology)
+        if os.environ.get("SFT80000_REQUIRE_GRIPPER_SNAPSHOT") == "1":
+            from matrix_contract import validate_gripper_snapshot
+            validate_gripper_snapshot(topology)
         (output / "topology.json").write_text(json.dumps(topology, indent=2))
         ready = time.monotonic()
         env.set_global_step(0).wait(); rollout.set_global_step(0).wait()
@@ -183,6 +193,11 @@ def run():
                    "action_transport": proof, "graph_by_process": graph_by_process,
                    "sink_counts": counts, "sink_errors": errors}
         (output / "result.json").write_text(json.dumps(summary, indent=2))
+    except BaseException:
+        if gpu_guard_requested:
+            (output / "init-gates").mkdir(exist_ok=True)
+            (output / "init-gates" / "abort").write_text("guarded execution failed\n")
+        raise
     finally:
         try:
             if guard is not None and (output / "init-gates" / "abort").exists():

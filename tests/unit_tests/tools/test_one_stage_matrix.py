@@ -119,3 +119,20 @@ def test_candidate_audit_requires_stateonly_and_default_allocator():
         altered[0]['stages'][0][1][field] = bad
         with pytest.raises(ValueError):
             validate_stateonly_candidate(altered)
+
+
+def test_optimized_worlds_require_prestart_and_live_gripper():
+    import copy
+    import pytest
+    from matrix_contract import validate_camera_settings, validate_gripper_snapshot, validate_stateonly_candidate
+    world={'capture_extra_reads':7,'prestart_candidate':True,'candidate_state_only':True,
+           'malloc_arena_max':None,'gripper_snapshot':True}
+    ranks=[{'rank':r,'stages':[[dict(world),dict(world)]]} for r in range(8)]
+    validate_camera_settings(ranks,7,prestart=True)
+    validate_stateonly_candidate(ranks);validate_gripper_snapshot(ranks)
+    for key,bad in [('prestart_candidate',False),('gripper_snapshot',False),('candidate_state_only',False)]:
+        changed=copy.deepcopy(ranks);changed[-1]['stages'][0][-1][key]=bad
+        with pytest.raises(ValueError):
+            if key=='prestart_candidate':validate_camera_settings(changed,7,prestart=True)
+            elif key=='gripper_snapshot':validate_gripper_snapshot(changed)
+            else:validate_stateonly_candidate(changed)
