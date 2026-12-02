@@ -34,6 +34,6 @@ def main():
     args=parser.parse_args();args.output.mkdir(parents=True,exist_ok=False)
     cfg=configure(OmegaConf.load(args.v18),args.output)
     (args.output/'config.yaml').write_text(OmegaConf.to_yaml(cfg))
-    (args.output/'contract.json').write_text(json.dumps({'envs':64,'worlds_per_gpu':1,'lanes_per_world':8,'pipeline_stages':1,'chunks_per_lane':48,'controls_per_chunk':50,'global_batch_size':256,'microbatch_per_rank':4,'world_size':8,'gradient_accumulation':8,'max_optimizer_steps':1,'behavior_policy':'real sampled DM05','baseline':'v18 except output paths, train stage/shared-world layout, microbatch and first-step bound'},indent=2)+'\n')
+    (args.output/'contract.json').write_text(json.dumps({'envs':64,'worlds_per_gpu':1,'lanes_per_world':8,'pipeline_stages':1,'chunks_per_lane':48,'controls_per_chunk':50,'global_batch_size':256,'microbatch_per_rank':4,'world_size':8,'gradient_accumulation':8,'max_outer_iterations':1,'behavior_policy':'real sampled DM05','baseline':'v18 except output paths, train stage/shared-world layout, microbatch and first-step bound'},indent=2)+'\n')
 
 if __name__=='__main__': main()
