@@ -109,7 +109,12 @@ def run():
                 prestart=os.environ.get("SFT80000_REQUIRE_PRESTART") == "1")
         if os.environ.get("SFT80000_REQUIRE_CANDIDATE_STATE_ONLY") == "1":
             from matrix_contract import validate_stateonly_candidate
-            validate_stateonly_candidate(topology)
+            validate_stateonly_candidate(
+                topology, malloc_arena_max=os.environ.get("SFT80000_MALLOC_ARENA_MAX"))
+        required_geometry = os.environ.get("SFT80000_REQUIRE_POOLED_GEOMETRY")
+        if required_geometry:
+            from matrix_contract import validate_pooled_geometry
+            validate_pooled_geometry(topology, required_geometry)
         if os.environ.get("SFT80000_REQUIRE_GRIPPER_SNAPSHOT") == "1":
             from matrix_contract import validate_gripper_snapshot
             validate_gripper_snapshot(topology)

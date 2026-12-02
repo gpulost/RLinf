@@ -104,13 +104,22 @@ def validate_camera_settings(ranks, extra_reads, *, prestart=False):
                     raise ValueError(f"rank {rank['rank']}: unexpected World settings: {world}")
 
 
-def validate_stateonly_candidate(ranks):
-    """Check the World-reported candidate mode and default allocator."""
+def validate_stateonly_candidate(ranks, *, malloc_arena_max=None):
+    """Check the World-reported candidate mode and selected allocator."""
     for rank in ranks:
         for stage in rank['stages']:
             for world in stage:
-                if world.get('candidate_state_only') is not True or world.get('malloc_arena_max', '') is not None:
+                if world.get('candidate_state_only') is not True or world.get('malloc_arena_max', '') != malloc_arena_max:
                     raise ValueError(f"rank {rank['rank']}: unexpected candidate or allocator: {world}")
+
+
+def validate_pooled_geometry(ranks, expected):
+    """Check the pooled geometry mode reported by each World."""
+    for rank in ranks:
+        for stage in rank['stages']:
+            for world in stage:
+                if world.get('pooled_geometry') != expected:
+                    raise ValueError(f"rank {rank['rank']}: unexpected pooled geometry: {world}")
 
 
 def validate_gripper_snapshot(ranks):

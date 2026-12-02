@@ -136,3 +136,22 @@ def test_optimized_worlds_require_prestart_and_live_gripper():
             if key=='prestart_candidate':validate_camera_settings(changed,7,prestart=True)
             elif key=='gripper_snapshot':validate_gripper_snapshot(changed)
             else:validate_stateonly_candidate(changed)
+
+
+def test_stateonly_allocator_and_pooled_geometry_are_checked_per_world():
+    import copy
+    import pytest
+    from matrix_contract import validate_pooled_geometry, validate_stateonly_candidate
+    world = {'candidate_state_only': True, 'malloc_arena_max': '2',
+             'pooled_geometry': 'native_instance'}
+    ranks = [{'rank': rank, 'stages': [[dict(world), dict(world)]]} for rank in range(8)]
+    validate_stateonly_candidate(ranks, malloc_arena_max='2')
+    validate_pooled_geometry(ranks, 'native_instance')
+    for key in ('malloc_arena_max', 'pooled_geometry'):
+        broken = copy.deepcopy(ranks)
+        del broken[-1]['stages'][0][-1][key]
+        with pytest.raises(ValueError):
+            if key == 'malloc_arena_max':
+                validate_stateonly_candidate(broken, malloc_arena_max='2')
+            else:
+                validate_pooled_geometry(broken, 'native_instance')
