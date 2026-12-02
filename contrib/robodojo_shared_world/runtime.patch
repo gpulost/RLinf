@@ -2732,10 +2732,10 @@ index 0000000..41b4e36
 +        raise RuntimeError(f"MDL binding mismatch for {prim_path}: expected {material_path}")
 diff --git a/robodojo_runtime/shared_world.py b/robodojo_runtime/shared_world.py
 new file mode 100644
-index 0000000..a6d30d1
+index 0000000..9f15e5b
 --- /dev/null
 +++ b/robodojo_runtime/shared_world.py
-@@ -0,0 +1,694 @@
+@@ -0,0 +1,703 @@
 +"""One Isaac scene with independent RoboDojo episode boundaries."""
 +
 +from copy import deepcopy
@@ -3204,6 +3204,9 @@ index 0000000..a6d30d1
 +            per_camera_render_products=_shared_world_camera_mode(config) == "per_camera",
 +        )
 +        self._per_camera = _shared_world_camera_mode(config) == "per_camera"
++        # RTX may report a ready image before cold-start materials finish rendering.
++        # Warm only the first tiled capture; never advance the physics clock.
++        self._cold_tiled_capture_pending = not self._per_camera
 +        self._terminated = [False] * n_envs
 +        self._truncated = [False] * n_envs
 +        self._last_obs = [None] * n_envs
@@ -3352,18 +3355,24 @@ index 0000000..a6d30d1
 +        from env.camera_manager.capture.camera_view import CameraNotReady
 +
 +        env = self.env
-+        deadline = time.monotonic() + _CAMERA_READY_TIMEOUT
-+        for attempt in range(_CAMERA_READY_ATTEMPTS):
-+            if getattr(self, "_per_camera", False):
-+                _render_camera_products(env, lanes)
-+            else:
-+                env.render()
-+            try:
-+                raw = env.obs_manager.get_obs(env_idx_list=lanes)
-+                break
-+            except CameraNotReady as error:
-+                if attempt + 1 == _CAMERA_READY_ATTEMPTS or time.monotonic() >= deadline:
-+                    raise RuntimeError(f"Camera was not ready after {attempt + 1} renders: {error}") from error
++        # A nonempty buffer does not guarantee that cold RTX materials have
++        # converged. 64 successful reads are a bounded warmup measured on the
++        # supported scene, not a generic material-readiness guarantee.
++        reads = 64 if getattr(self, "_cold_tiled_capture_pending", False) else 1
++        for _ in range(reads):
++            deadline = time.monotonic() + _CAMERA_READY_TIMEOUT
++            for attempt in range(_CAMERA_READY_ATTEMPTS):
++                if getattr(self, "_per_camera", False):
++                    _render_camera_products(env, lanes)
++                else:
++                    env.render()
++                try:
++                    raw = env.obs_manager.get_obs(env_idx_list=lanes)
++                    break
++                except CameraNotReady as error:
++                    if attempt + 1 == _CAMERA_READY_ATTEMPTS or time.monotonic() >= deadline:
++                        raise RuntimeError(f"Camera was not ready after {attempt + 1} renders: {error}") from error
++        self._cold_tiled_capture_pending = False
 +        for lane in lanes:
 +            self._last_obs[lane] = _training_observation(deepcopy(raw[lane]), raw[lane]["instruction"])
 +
@@ -4452,6 +4461,54 @@ index 8b3cb7f..f9e7ee4 100644
  def test_shutdown_clears_stale_syntheticdata_handles_before_replicator_ticks(
      monkeypatch,
  ):
+diff --git a/tests/test_cold_render_readiness.py b/tests/test_cold_render_readiness.py
+new file mode 100644
+index 0000000..2bfe354
+--- /dev/null
++++ b/tests/test_cold_render_readiness.py
+@@ -0,0 +1,42 @@
++import sys
++from types import ModuleType, SimpleNamespace
++import pytest
++from robodojo_runtime import shared_world
++
++
++def world_with_frames(monkeypatch, fail=False):
++    module = ModuleType('env.camera_manager.capture.camera_view')
++    class CameraNotReady(Exception):
++        pass
++    module.CameraNotReady = CameraNotReady
++    monkeypatch.setitem(sys.modules, module.__name__, module)
++    monkeypatch.setattr(shared_world, '_training_observation', lambda raw, instruction: raw['frame'])
++    calls = []
++    class Obs:
++        def get_obs(self, env_idx_list):
++            calls.append(tuple(env_idx_list))
++            if fail: raise CameraNotReady('empty')
++            return {i: {'frame': len(calls), 'instruction': ''} for i in env_idx_list}
++    world = object.__new__(shared_world.SharedWorld)
++    world._per_camera = False
++    world._cold_tiled_capture_pending = True
++    world._last_obs = [None, None]
++    world.env = SimpleNamespace(render=lambda: None, obs_manager=Obs())
++    return world, calls
++
++
++def test_cold_capture_returns_warmed_frame_once_without_touching_peer(monkeypatch):
++    world, calls = world_with_frames(monkeypatch)
++    world._capture([0])
++    assert len(calls) == 64 and all(c == (0,) for c in calls)
++    assert world._last_obs == [64, None]
++    world._capture([1])
++    assert len(calls) == 65 and world._last_obs == [64, 65]
++
++
++def test_cold_capture_failure_does_not_publish_or_clear_pending(monkeypatch):
++    world, calls = world_with_frames(monkeypatch, fail=True)
++    with pytest.raises(RuntimeError, match='Camera was not ready'):
++        world._capture([0])
++    assert len(calls) == shared_world._CAMERA_READY_ATTEMPTS
++    assert world._last_obs == [None, None] and world._cold_tiled_capture_pending
 diff --git a/tests/test_control_manager.py b/tests/test_control_manager.py
 new file mode 100644
 index 0000000..ee8948c
