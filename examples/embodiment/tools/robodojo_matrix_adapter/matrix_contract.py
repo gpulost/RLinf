@@ -122,6 +122,36 @@ def validate_pooled_geometry(ranks, expected):
                     raise ValueError(f"rank {rank['rank']}: unexpected pooled geometry: {world}")
 
 
+def validate_native_instance_pool(ranks, lanes):
+    """Require the frozen cold-start USD/physics pool audit on each World."""
+    exact = {'layout_count': 55, 'catalog_variants': 181, 'unique_prototypes': 181}
+    fields = ('bodies', 'instances', 'colliders', 'enabled_colliders', 'owned_colliders')
+    for rank in ranks:
+        for stage in rank['stages']:
+            for world in stage:
+                audit = world.get('pool_audit')
+                if not isinstance(audit, dict):
+                    raise ValueError(f"rank {rank['rank']}: missing native pool audit")
+                if any(type(audit.get(key)) is not int or audit[key] != value for key, value in exact.items()):
+                    raise ValueError(f"rank {rank['rank']}: unexpected native pool inventory")
+                if audit.get('collision_matrix_verified') is not True:
+                    raise ValueError(f"rank {rank['rank']}: collision isolation is unverified")
+                per_lane = audit.get('per_lane')
+                if not isinstance(per_lane, list) or len(per_lane) != lanes:
+                    raise ValueError(f"rank {rank['rank']}: incomplete lane pool audit")
+                lane_ids = [item.get('lane') if isinstance(item, dict) else None for item in per_lane]
+                if any(type(lane) is not int for lane in lane_ids) or set(lane_ids) != set(range(lanes)):
+                    raise ValueError(f"rank {rank['rank']}: invalid pool lane identities")
+                for item in per_lane:
+                    if any(type(item.get(key)) is not int or item[key] != 181 for key in fields):
+                        raise ValueError(f"rank {rank['rank']}: invalid body/instance/collider inventory")
+                    active, members = item.get('active_layout_bodies'), item.get('collision_group_members')
+                    if type(active) is not int or not 9 <= active <= 11:
+                        raise ValueError(f"rank {rank['rank']}: invalid active layout inventory")
+                    if type(members) is not int or members < 181:
+                        raise ValueError(f"rank {rank['rank']}: invalid collision group inventory")
+
+
 def validate_gripper_snapshot(ranks):
     """Require the actual live World controller to enable the snapshot."""
     for rank in ranks:

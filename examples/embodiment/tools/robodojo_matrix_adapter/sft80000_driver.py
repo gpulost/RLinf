@@ -115,6 +115,9 @@ def run():
         if required_geometry:
             from matrix_contract import validate_pooled_geometry
             validate_pooled_geometry(topology, required_geometry)
+        if os.environ.get("SFT80000_REQUIRE_NATIVE_POOL_AUDIT") == "1":
+            from matrix_contract import validate_native_instance_pool
+            validate_native_instance_pool(topology, smoke_lanes if smoke else lanes_per_world)
         if os.environ.get("SFT80000_REQUIRE_GRIPPER_SNAPSHOT") == "1":
             from matrix_contract import validate_gripper_snapshot
             validate_gripper_snapshot(topology)

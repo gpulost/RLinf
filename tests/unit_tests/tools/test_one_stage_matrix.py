@@ -155,3 +155,29 @@ def test_stateonly_allocator_and_pooled_geometry_are_checked_per_world():
                 validate_stateonly_candidate(broken, malloc_arena_max='2')
             else:
                 validate_pooled_geometry(broken, 'native_instance')
+
+
+def test_native_pool_audit_checks_every_world_and_lane():
+    import copy
+    import pytest
+    from matrix_contract import validate_native_instance_pool
+    lane = {'bodies': 181, 'instances': 181, 'colliders': 181, 'enabled_colliders': 181,
+            'owned_colliders': 181, 'active_layout_bodies': 9, 'collision_group_members': 200}
+    audit = {'layout_count': 55, 'catalog_variants': 181, 'unique_prototypes': 181,
+             'collision_matrix_verified': True, 'per_lane': [{'lane': n, **lane} for n in range(16)]}
+    ranks = [{'rank': n, 'stages': [[{'pool_audit': copy.deepcopy(audit)},
+                                     {'pool_audit': copy.deepcopy(audit)}]]} for n in range(8)]
+    validate_native_instance_pool(ranks, 16)
+    for field, value in [('bodies', 180), ('instances', 0), ('colliders', 180),
+                         ('enabled_colliders', 180), ('owned_colliders', 180),
+                         ('active_layout_bodies', 12), ('collision_group_members', 180), ('lane', 0)]:
+        broken = copy.deepcopy(ranks)
+        broken[-1]['stages'][0][-1]['pool_audit']['per_lane'][-1][field] = value
+        with pytest.raises(ValueError):
+            validate_native_instance_pool(broken, 16)
+    for field, value in [('layout_count', 54), ('catalog_variants', 180),
+                         ('unique_prototypes', 180), ('collision_matrix_verified', False)]:
+        broken = copy.deepcopy(ranks)
+        broken[-1]['stages'][0][-1]['pool_audit'][field] = value
+        with pytest.raises(ValueError):
+            validate_native_instance_pool(broken, 16)
