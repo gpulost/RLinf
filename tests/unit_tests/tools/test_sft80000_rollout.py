@@ -106,6 +106,16 @@ def test_config_uses_native_and_does_not_collect_ppo_data(tmp_path):
     assert full_probe.env.train.total_num_envs == 32
     assert full_probe.env.train.task_config.shared_world_reset_concurrency == 1
     assert full_probe.env.train.task_config.shared_world_lanes_per_world == 16
+    with pytest.raises(ValueError, match="1–6"):
+        configure(out, "/tmp/ckpt", tmp_path, "/tmp/assets", smoke=True, smoke_decisions=48)
+    complete_probe = configure(out, "/tmp/ckpt", tmp_path, "/tmp/assets", smoke=True,
+                               smoke_lanes=2, smoke_worlds=2, smoke_decisions=48,
+                               allow_full_probe=True)
+    assert complete_probe.env.train.total_num_envs == 4
+    assert complete_probe.env.train.max_steps_per_rollout_epoch == 2400
+    with pytest.raises(ValueError, match="1–48"):
+        configure(out, "/tmp/ckpt", tmp_path, "/tmp/assets", smoke=True,
+                  smoke_decisions=49, allow_full_probe=True)
 
 
 def test_general_pickup_horizon_and_layout_rng_are_explicit(tmp_path):

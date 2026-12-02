@@ -44,7 +44,7 @@ def run():
                           policy_seed=int(os.environ["SFT80000_POLICY_SEED"]),
                           output=output / "workload.json")
     cfg = OmegaConf.load(os.environ["MATRIX_CONFIG_PATH"])
-    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke, lanes_per_world=lanes_per_world, reset_concurrency=reset_concurrency, task_name=task_name, layout_rng_seed=layout_seed, smoke_lanes=smoke_lanes, smoke_decisions=smoke_decisions, smoke_worlds=smoke_worlds))
+    cfg = validate_cfg(configure(cfg, os.environ["SFT80000_CHECKPOINT"], output, os.environ["ROBODOJO_ASSETS_ROOT"], smoke=smoke, lanes_per_world=lanes_per_world, reset_concurrency=reset_concurrency, task_name=task_name, layout_rng_seed=layout_seed, smoke_lanes=smoke_lanes, smoke_decisions=smoke_decisions, smoke_worlds=smoke_worlds, allow_full_probe=os.environ.get("SFT80000_ALLOW_FULL_PROBE") == "1"))
     (output / "resolved-config.yaml").write_text(OmegaConf.to_yaml(cfg, resolve=True))
     cluster = Cluster(cluster_cfg=cfg.cluster, distributed_log_dir=cfg.runner.per_worker_log_path)
     placement = HybridComponentPlacement(cfg, cluster)

@@ -5,13 +5,14 @@ from omegaconf import open_dict
 from matrix_contract import configure_assets_root, configure_workload
 from output_isolation import isolate_outputs
 
-def configure(cfg, checkpoint, output, assets, *, smoke=False, lanes_per_world=16, reset_concurrency=None, task_name="put_bottles_into_dustbin", layout_rng_seed=None, smoke_lanes=2, smoke_decisions=2, smoke_worlds=1):
+def configure(cfg, checkpoint, output, assets, *, smoke=False, lanes_per_world=16, reset_concurrency=None, task_name="put_bottles_into_dustbin", layout_rng_seed=None, smoke_lanes=2, smoke_decisions=2, smoke_worlds=1, allow_full_probe=False):
     output = Path(output)
     with open_dict(cfg):
         configure_assets_root(cfg, assets)
         if smoke:
-            if smoke_worlds not in (1, 2) or smoke_lanes not in (2, 4, 8, 16) or smoke_decisions not in range(1, 7):
-                raise ValueError("probe requires 1–2 worlds, 2/4/8/16 lanes and 1–6 decisions")
+            maximum = 48 if allow_full_probe else 6
+            if smoke_worlds not in (1, 2) or smoke_lanes not in (2, 4, 8, 16) or smoke_decisions not in range(1, maximum + 1):
+                raise ValueError(f"probe requires 1–2 worlds, 2/4/8/16 lanes and 1–{maximum} decisions")
             cfg.rollout.pipeline_stage_num = 1
             cfg.env.train.task_config.shared_world = True
             cfg.env.train.task_config.shared_world_lanes_per_world = smoke_lanes
