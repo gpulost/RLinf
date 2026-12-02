@@ -4,7 +4,7 @@ import ray
 from omegaconf import OmegaConf,open_dict
 from mock_ext import register
 from output_isolation import isolate_outputs
-from matrix_contract import configure_workload, validate_import_source, validate_topology, SCHEMA
+from matrix_contract import configure_workload, parse_gpu_map, validate_import_source, validate_topology, SCHEMA
 register()
 import rlinf,robodojo_runtime
 imports={'rlinf':rlinf.__file__,'robodojo_runtime':robodojo_runtime.__file__}
@@ -41,11 +41,12 @@ try:
  if end_topology!=topology:raise RuntimeError('world topology changed during rollout')
  print('MOCK_ROLLOUT_SECONDS',end-run,'TOTAL_SINCE_DRIVER',end-start,'SINK_COUNTS',counts,flush=True)
  def gpu_map():
-  data=subprocess.check_output(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader,nounits'],text=True)
-  return {int(a.strip()):b.strip() for a,b in (line.split(',') for line in data.splitlines() if line.strip())}
+  data=subprocess.check_output(['nvidia-smi','--query-compute-apps=pid,gpu_uuid','--format=csv,noheader,nounits'],text=True,timeout=10)
+  (p/'gpu-compute-processes.csv').write_text(data)
+  return parse_gpu_map(data)
  gpu_by_pid=gpu_map();starts={x['rank']:x for x in start_resident};ranks=[]
  for item in end_resident:
-  before=starts[item['rank']];uuid=gpu_by_pid.get(item['pid'])
+  before=starts[item['rank']];uuids=gpu_by_pid.get(item['pid'],set());uuid=next(iter(uuids)) if len(uuids)==1 else None
   if item['stage_count']!=1 or before['stage_count']!=1 or not uuid or before['pid']!=item['pid'] or before['cuda_parameter_bytes']!=item['cuda_parameter_bytes'] or item['non_cuda_parameter_bytes'] or before['non_cuda_parameter_bytes']:
    raise RuntimeError(f'residency changed or missing: {before} {item} uuid={uuid}')
   ranks.append(dict(item,gpu_uuid=uuid,verified_start=True,verified_end=True,start=before))
@@ -53,7 +54,7 @@ try:
  rank_gpu={x['rank']:x['gpu_uuid'] for x in ranks}
  for entry in topology:
   for world in entry['stages'][0]:
-   if gpu_by_pid.get(world['pid']) != rank_gpu[entry['rank']]:raise RuntimeError(f'world GPU does not match policy rank: {entry} {gpu_by_pid.get(world["pid"])}')
+   if gpu_by_pid.get(world['pid'],set()) != {rank_gpu[entry['rank']]}:raise RuntimeError(f'world GPU does not match policy rank: {entry} {gpu_by_pid.get(world["pid"])}')
  (p/'resident.json').write_text(json.dumps({'ranks':ranks},indent=2))
  records=[json.loads(line) for path in p.glob('chunk-*.jsonl') for line in path.read_text().splitlines()]
  expected=8*48
