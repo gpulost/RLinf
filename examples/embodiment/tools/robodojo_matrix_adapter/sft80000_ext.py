@@ -96,6 +96,7 @@ def build_policy(cfg, torch_dtype=None):
             self.model = model
             self.policy = policy
             self.model_metadata = metadata
+            self._input_sequence = 0
 
         def predict_action_batch(self, env_obs, **kwargs):
             del kwargs
@@ -104,6 +105,9 @@ def build_policy(cfg, torch_dtype=None):
             start = time.monotonic()
             from PIL import Image
             images, states, instructions = inputs
+            from policy_input_trace import save_policy_input
+            save_policy_input(images, states, instructions, self._input_sequence)
+            self._input_sequence += 1
             results = []
             for first in range(0, len(states), batch_size):
                 requests = []
