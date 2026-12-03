@@ -1,5 +1,7 @@
 # RoboDojo General pickup rollout 使用说明
 
+R01–R07 的完整性能表、项目改动和历史版本复现步骤见 [8 卡 rollout 性能与复现](20261203-robodojo-rollout-report.md)。
+
 本文覆盖 R06 与 R07 的项目依赖、初始化模式及单机 8 卡 General pickup rollout。实测使用 checkpoint-80000、eager B4，每 GPU 两个 World、每个 World 八条 lane。每条 lane 采集 48 次 decision，每次最多执行 50 个 action，episode 上限为 200 个实际控制步。
 
 ## 项目与运行数据
