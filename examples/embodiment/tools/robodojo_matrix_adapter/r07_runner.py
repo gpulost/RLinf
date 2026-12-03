@@ -18,6 +18,8 @@ import threading
 import time
 import traceback
 
+from r07_initialization import WORLD_INIT_MODES, world_launch_deadline
+
 
 def append_record(path, record):
     with path.open("a", encoding="utf-8") as stream:
@@ -43,27 +45,36 @@ def convert_observations(observations):
     }
 
 
-def world_loop(rank, world, start_time, config, output, requests, stopped, cold_capture_lock):
-    import numpy as np
-    from robodojo_runtime.bridge import VectorEnv
-
+def world_loop(rank, world, start_time, config, output, requests, stopped, cold_capture_lock,
+               world_init_mode="staggered_world", first_world_ready=None):
     world_id = rank + 8 * world
-    deadline = start_time + 7.5 * world_id
-    delay = deadline - time.monotonic()
-    if delay > 0:
-        stopped.wait(delay)
-    if stopped.is_set():
-        return
-
     output_file = output / f"world-{world_id:02d}.jsonl"
-    local_config = dict(config)
-    local_config["layout_rng_lane_offset"] = rank * 16 + world * 8
-    local_config["save_dir"] = str(output / f"world-{world_id:02d}")
     env = None
     try:
+        import numpy as np
+        from robodojo_runtime.bridge import VectorEnv
+
+        deadline = world_launch_deadline(start_time, world_id, world_init_mode)
+        delay = deadline - time.monotonic()
+        if delay > 0:
+            stopped.wait(delay)
+        if stopped.is_set():
+            return
+        local_config = dict(config)
+        local_config["layout_rng_lane_offset"] = rank * 16 + world * 8
+        local_config["save_dir"] = str(output / f"world-{world_id:02d}")
+        if world_init_mode == "parallel_rank" and world == 1:
+            if first_world_ready is None:
+                raise ValueError("parallel_rank requires a first World readiness event")
+            while not first_world_ready.wait(timeout=1):
+                if stopped.is_set():
+                    return
+            if stopped.is_set():
+                return
         append_record(output_file, {
             "event": "launch", "world": world_id, "rank": rank, "slot": world,
             "scheduled_monotonic": deadline, "actual_monotonic": time.monotonic(),
+            "world_init_mode": world_init_mode,
         })
         env = VectorEnv(local_config, n_envs=8, env_seeds=list(range(8)))
         topology = env.world_topology()
@@ -76,6 +87,8 @@ def world_loop(rank, world, start_time, config, output, requests, stopped, cold_
             observation = env.get_obs()
         append_record(output_file, {"event": "ready", "time_monotonic": time.monotonic(),
                                     "topology": topology})
+        if world == 0 and first_world_ready is not None:
+            first_world_ready.set()
         for decision in range(48):
             if stopped.is_set():
                 return
@@ -127,7 +140,13 @@ def world_loop(rank, world, start_time, config, output, requests, stopped, cold_
                                     "traceback": traceback.format_exc()})
     finally:
         if env is not None:
-            env.close(clear_cache=False)
+            try:
+                env.close(clear_cache=False)
+            except BaseException as exc:
+                stopped.set()
+                requests.put((world_id, -1, None, exc))
+                append_record(output_file, {"event": "error", "phase": "close", "error": repr(exc),
+                                            "traceback": traceback.format_exc()})
 
 
 def rank_main(args):
@@ -152,8 +171,10 @@ def rank_main(args):
     requests = queue.Queue()
     stopped = threading.Event()
     cold_capture_lock = threading.Lock()
+    first_world_ready = threading.Event()
     threads = [threading.Thread(target=world_loop, args=(rank, world, args.start_time, config,
-                                                          output, requests, stopped, cold_capture_lock),
+                                                          output, requests, stopped, cold_capture_lock,
+                                                          args.world_init_mode, first_world_ready),
                                 daemon=False)
                for world in range(2)]
     for thread in threads:
@@ -202,6 +223,7 @@ def main():
     parser.add_argument("--start-time", type=float, required=True)
     parser.add_argument("--config", required=True)
     parser.add_argument("--output", required=True)
+    parser.add_argument("--world-init-mode", choices=WORLD_INIT_MODES, default="staggered_world")
     args = parser.parse_args()
     if not 0 <= args.rank < 8:
         raise ValueError("rank must be between 0 and 7")

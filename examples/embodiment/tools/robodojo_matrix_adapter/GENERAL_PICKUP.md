@@ -1,5 +1,8 @@
 # General pickup rollout
 
+For the project layout, model and asset paths, and runnable R06/R07 setup, see
+[RoboDojo General pickup 使用说明](README-RoboDojo.md).
+
 The `SFT80000` inference-only RLinf launcher can use RoboDojo's native
 `general_pickup` task when paired with a compatible shared-world runtime. Set
 `SFT80000_TASK=general_pickup`, `SFT80000_LAYOUT_RNG_SEED` and
@@ -67,3 +70,26 @@ UTC+8 time and monotonic timestamp in `init-gates/started-<rank>` at environment
 construction and `ready-<rank>` after cold reset. `init-gates/progress.json`
 lists ranks by milestone. The independent per-GPU reset limit still comes
 from `SFT80000_RESET_CONCURRENCY`.
+
+The independent World coordinator accepts `--world-init-mode staggered_world`
+(the default) or `--world-init-mode parallel_rank`. In `staggered_world`, the
+16 Worlds have deadlines 7.5 seconds apart in the order GPU rank 0–7, then the
+second World on each GPU. In `parallel_rank`, all GPU ranks may start together;
+the second World on a GPU starts after that GPU's first World completes its
+initial reset and camera capture. A ready World begins independent rollout
+without waiting for another GPU or World. `schedule.json` records the mode,
+the planned launch deadlines and the per-GPU readiness dependency. The actual
+launch and ready times remain in the World logs. For example:
+
+```bash
+python examples/embodiment/tools/robodojo_matrix_adapter/r07_coordinator.py \
+  --config /path/to/config.yaml --output /path/to/output \
+  --world-init-mode parallel_rank
+```
+
+The mode controls initialization only. The independent World coordinator uses
+the RLinf policy adapter and retains independent World scheduling in both modes;
+it does not switch to the synchronous RLinf EnvWorker used by R06. The
+`parallel_rank` per-GPU launch order approximates R06's serial startup of two
+Worlds: R06 creates both remote workers before it resets or captures either,
+whereas this runner starts its second World after the first is fully ready.
