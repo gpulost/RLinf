@@ -19,6 +19,17 @@ import time
 import traceback
 
 
+def lanes_per_world(config):
+    """Validate the single-node, two-World-per-rank rollout topology."""
+    train = config["env"]["train"]
+    lanes = train["task_config"]["shared_world_lanes_per_world"]
+    if isinstance(lanes, bool) or not isinstance(lanes, int) or lanes < 1:
+        raise ValueError("shared_world_lanes_per_world must be a positive integer")
+    if train["total_num_envs"] != 8 * 2 * lanes:
+        raise ValueError("total_num_envs must equal 8 ranks * 2 Worlds * lanes")
+    return lanes
+
+
 def append_record(path, record):
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, default=str) + "\n")
@@ -57,7 +68,8 @@ def world_loop(rank, world, start_time, config, output, requests, stopped, cold_
 
     output_file = output / f"world-{world_id:02d}.jsonl"
     local_config = dict(config)
-    local_config["layout_rng_lane_offset"] = rank * 16 + world * 8
+    lanes = local_config["shared_world_lanes_per_world"]
+    local_config["layout_rng_lane_offset"] = rank * 2 * lanes + world * lanes
     local_config["save_dir"] = str(output / f"world-{world_id:02d}")
     env = None
     try:
@@ -65,9 +77,9 @@ def world_loop(rank, world, start_time, config, output, requests, stopped, cold_
             "event": "launch", "world": world_id, "rank": rank, "slot": world,
             "scheduled_monotonic": deadline, "actual_monotonic": time.monotonic(),
         })
-        env = VectorEnv(local_config, n_envs=8, env_seeds=list(range(8)))
+        env = VectorEnv(local_config, n_envs=lanes, env_seeds=list(range(lanes)))
         topology = env.world_topology()
-        if len(topology) != 1 or topology[0]["lanes"] != 8:
+        if len(topology) != 1 or topology[0]["lanes"] != lanes:
             raise RuntimeError(f"unexpected world topology: {topology}")
         env.reset()
         # Independent world processes share one GPU. Serialize only the first
@@ -102,7 +114,7 @@ def world_loop(rank, world, start_time, config, output, requests, stopped, cold_
                 {"lane": lane, "success": bool(terminated[lane]),
                  "terminated": bool(terminated[lane]), "truncated": bool(truncated[lane]),
                  "info": infos[lane]}
-                for lane in range(8) if finished[lane]
+                for lane in range(lanes) if finished[lane]
             ]
             executed = [int(info["executed_steps"]) for info in infos]
             if any(count < 0 or count > 50 for count in executed):
@@ -147,7 +159,9 @@ def rank_main(args):
     output.mkdir(parents=True, exist_ok=True)
     os.environ["RANK"] = str(rank)
     os.environ["MOCK_OUTPUT"] = str(output)
-    config = yaml.safe_load(Path(args.config).read_text())["env"]["train"]["task_config"]
+    full_config = yaml.safe_load(Path(args.config).read_text())
+    lanes = lanes_per_world(full_config)
+    config = full_config["env"]["train"]["task_config"]
     config["cuda_device"] = 0
     requests = queue.Queue()
     stopped = threading.Event()
@@ -175,7 +189,7 @@ def rank_main(args):
                 with torch.inference_mode():
                     action, _ = policy.predict_action_batch(obs)
                 action = np.asarray(action.detach().cpu(), dtype=np.float32)
-                if action.shape != (8, 50, 14):
+                if action.shape != (lanes, 50, 14):
                     raise ValueError(f"invalid action shape {action.shape}")
                 append_record(output / f"policy-{rank}.jsonl", {
                     "event": "action", "world": world_id, "decision": decision,
