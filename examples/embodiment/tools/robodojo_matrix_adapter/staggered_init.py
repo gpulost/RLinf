@@ -1,4 +1,4 @@
-"""Optional serial rank initialization with a real cgroup-v2 pressure guard."""
+"""Guard serial or parallel environment initialization using cgroup-v2 usage."""
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -50,13 +50,13 @@ def grant_wait_timeout(rank_timeout_s, rank_count=8):
     return rank_timeout_s * rank_count + 300
 
 
-def wait_for_grant(output, rank, *, timeout_s=3600):
+def wait_for_grant(output, rank, *, timeout_s=3600, parallel=False):
     gates = Path(output) / "init-gates"
     deadline = time.monotonic() + timeout_s
     while True:
         if (gates / "abort").exists():
             raise RuntimeError("staggered initialization aborted")
-        if (gates / f"grant-{rank}").exists():
+        if (gates / f"grant-{rank}").exists() and (not parallel or (gates / "grant-all").exists()):
             return
         if time.monotonic() >= deadline:
             raise TimeoutError(f"rank {rank} did not receive initialization grant")
@@ -89,4 +89,62 @@ def run_staggered_init(output, result, rank_count, guard, *, rank_timeout_s=3600
         result.wait()
     except BaseException:
         (gates / "abort").write_text("abort\n")
+        raise
+
+def _receipt(path, **fields):
+    data = {"time_utc8": datetime.now(timezone(timedelta(hours=8))).isoformat(),
+            "monotonic_ns": time.monotonic_ns(), **fields}
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data) + "\n")
+    tmp.replace(path)
+
+
+def mark_rank_event(output, rank, event, **details):
+    """Publish a complete worker milestone even while the driver is polling."""
+    _receipt(Path(output) / "init-gates" / f"{event}-{rank}",
+             event=event, rank=rank, worker_pid=os.getpid(), **details)
+
+
+def run_parallel_init(output, rollout, env, rank_count, guard, *, rank_timeout_s=3600, poll_s=2):
+    """Load the policy, then release all post-collective environment ranks together."""
+    if rank_count <= 0 or rank_timeout_s <= 0 or poll_s <= 0:
+        raise ValueError("parallel initialization requires positive count, timeout and poll interval")
+    gates = Path(output) / "init-gates"
+    gates.mkdir(exist_ok=False)
+    ranks = list(range(rank_count))
+
+    def wait(result, phase):
+        deadline = time.monotonic() + rank_timeout_s
+        while True:
+            guard.sample(phase)
+            done = result.done()
+            if phase == "parallel-env-init":
+                state = {event: [r for r in ranks if (gates / f"{event}-{r}").exists()]
+                         for event in ("waiting", "started", "constructed", "ready", "failed")}
+                _receipt(gates / "progress.json", phase=phase, **state)
+                if state["failed"]:
+                    raise RuntimeError(f"environment initialization failed on ranks {state['failed']}")
+            if done:
+                result.wait()
+                return
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"{phase} exceeded {rank_timeout_s}s")
+            time.sleep(min(poll_s, max(0, deadline - time.monotonic())))
+
+    try:
+        guard.sample("before-model-load")
+        wait(rollout.init_worker(), "model-load")
+        guard.sample("after-model-load")
+        # All rank grants become effective at the single atomic grant-all rename.
+        for rank in ranks:
+            _receipt(gates / f"grant-{rank}", rank=rank, effective_on="grant-all")
+        _receipt(gates / "grant-all", ranks=ranks)
+        wait(env.init_worker(), "parallel-env-init")
+        for event in ("started", "ready"):
+            missing = [r for r in ranks if not (gates / f"{event}-{r}").is_file()]
+            if missing:
+                raise RuntimeError(f"environment initialization returned without {event} for ranks {missing}")
+        guard.sample("after-parallel-env-init")
+    except BaseException as exc:
+        _receipt(gates / "abort", error_type=type(exc).__name__)
         raise
