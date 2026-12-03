@@ -56,3 +56,44 @@ def test_exit_evidence_preserves_signal_and_requires_gpu_release(
     result = json.loads((tmp_path / "driver-exit.json").read_text())
     assert result["driver_exit"] == driver_exit
     assert result["ray_native_files"] == ["python-core-driver-test.log"]
+
+
+def test_cleanup_preserves_rlinf_signal_and_runs_remaining_stages():
+    from actor_channel_sink import run_cleanup
+    observed = []
+    def fail():
+        raise RuntimeError("secondary sink error")
+    def capture(event, **data):
+        observed.append((event, data))
+    with pytest.raises(SystemExit) as caught:
+        try:
+            raise SystemExit(-1)
+        finally:
+            run_cleanup([("sink", fail), ("ray", lambda: observed.append(("shutdown", {})))],
+                        sys.exc_info()[1], capture)
+    assert caught.value.code == -1
+    assert [event for event, _ in observed] == ["workload_error", "cleanup_error", "shutdown"]
+    assert observed[1][1]["stage"] == "sink"
+
+
+def test_cleanup_propagates_first_cleanup_failure_if_workload_succeeded():
+    from actor_channel_sink import run_cleanup
+    def fail(error):
+        raise error
+    with pytest.raises(ValueError, match="first") as caught:
+        run_cleanup([("env", lambda: fail(ValueError("first"))),
+                     ("sink", lambda: fail(RuntimeError("second")))], None, lambda *args, **kw: None)
+    assert any("second" in note for note in caught.value.__notes__)
+
+
+def test_preserve_native_log_from_an_earlier_ray_session(tmp_path, monkeypatch):
+    for name in ("session_a", "session_b"):
+        path = tmp_path / name / "logs"
+        path.mkdir(parents=True)
+        (path / "raylet.err").write_text(name)
+    (tmp_path / "session_latest").symlink_to("session_b", target_is_directory=True)
+    monkeypatch.setattr(collect_driver_exit, "sample_compute_pids", lambda: [])
+    assert collect_driver_exit.collect(tmp_path, tmp_path, 0) == 0
+    root = tmp_path / "ray-native-logs"
+    assert (root / "raylet.err").read_text() == "session_b"
+    assert (root / "session_a" / "raylet.err").read_text() == "session_a"

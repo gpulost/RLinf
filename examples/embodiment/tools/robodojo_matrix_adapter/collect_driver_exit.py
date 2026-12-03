@@ -22,13 +22,21 @@ def sample_compute_pids():
 def collect(out, tmp, driver_exit):
     ray_logs = out / "ray-native-logs"
     ray_logs.mkdir(exist_ok=True)
-    for source in [tmp / "session_latest" / "logs", tmp / "ray" / "session_latest" / "logs"]:
-        if source.is_dir():
+    saved = set()
+    for parent in (tmp, tmp / "ray"):
+        candidates = [parent / "session_latest", *sorted(parent.glob("session_*"))]
+        for session in candidates:
+            source = (session / "logs").resolve()
+            if source in saved or not source.is_dir():
+                continue
+            # Also retain preceding sessions if another library redialed Ray during cleanup.
+            destination = ray_logs if not saved else ray_logs / source.parent.name
+            destination.mkdir(exist_ok=True)
+            saved.add(source)
             for pattern in ("python-core-driver-*", "raylet.*", "gcs_server.*", "worker-*.err"):
                 for log in source.glob(pattern):
                     if log.is_file():
-                        shutil.copyfile(log, ray_logs / log.name)
-            break
+                        shutil.copyfile(log, destination / log.name)
     samples = []
     deadline = time.monotonic() + 30
     error = None
@@ -43,7 +51,7 @@ def collect(out, tmp, driver_exit):
             break
         time.sleep(1)
     evidence = {"driver_exit": driver_exit, "samples": samples, "query_error": error,
-                "ray_native_files": sorted(p.name for p in ray_logs.iterdir())}
+                "ray_native_files": sorted(str(p.relative_to(ray_logs)) for p in ray_logs.rglob("*") if p.is_file())}
     (out / "driver-exit.json").write_text(json.dumps(evidence, indent=2) + "\n")
     # Keep the original signal or failure code when cleanup is also incomplete.
     if driver_exit != 0:
