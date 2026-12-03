@@ -38,6 +38,18 @@ R06 的 DLAA、FXAA 各一轮，闭环轨迹不同。相同 rank、lane、首 ep
 
 ## 二、项目组织
 
+### Repository 的 fork 和代码基线
+
+![RoboDojo rollout 项目的 fork、分支基线与运行依赖关系](assets/robodojo-project-lineage.svg)
+
+图中实线表示 GitHub fork，虚线表示分支选择的代码基线或同一仓库内的分支派生，运行时调用单独标注。两条 RoboDojo 和 RLinf fork 链相互独立，二者之间通过 runtime 接口协作。
+
+- [RLinf/RLinf](https://github.com/RLinf/RLinf) 是 [guozhen1997/RLinf](https://github.com/guozhen1997/RLinf) 和 [gpulost/RLinf](https://github.com/gpulost/RLinf) 的共同 fork 上游。PR #1930 来源于前者；我们的实验分支基于该 PR 的历史 head [7e9e09da](https://github.com/guozhen1997/RLinf/commit/7e9e09da76c40f69cf8d121bf4f820b0a07a1f24)，这是一条代码基线关系。
+- [RoboDojo-Benchmark/RoboDojo](https://github.com/RoboDojo-Benchmark/RoboDojo) → [RLinf/RoboDojo](https://github.com/RLinf/RoboDojo) → [gpulost/RoboDojo](https://github.com/gpulost/RoboDojo) 是 GitHub fork 链。PR 历史依赖锁指定 runtime 基线 [6d76a0c](https://github.com/RLinf/RoboDojo/commit/6d76a0c4a49a7a47bf5ee3924de2ccd7ecb8a8b7)；它包含上游 RoboDojo 代码及额外 patch。
+- dexbotic-open 的 80000 推理分支从同仓库的 zrt/dm_sft_20260929 派生；dexmalharness 是独立项目，提供 policy wrapper。checkpoint-80000 是内部 BOS 权重，不是 repository；模型代码和权重保留在内部。
+
+### Rollout 时的调用关系
+
 ~~~text
                     AIHC Job / Isaac Sim 5.1
                               │
@@ -89,36 +101,88 @@ R05 使用 candidate 进程准备场景，R06 的 fast reset 跳过每次新建 
 ccr-2ff5lkkz-vpc.cnc.bj.baidubce.com/dm/robodojo@sha256:16183f0d6350df2dc134b6e416094e9eee90a6f734e6b153911dc41fdd005868
 ~~~
 
-GPU Job 中须启用 graphics 和 compute。bd 的 /liuke 被挂载为 Job 内 /dexmal-jingxinghui-data。以下路径均为 Job 内路径；在其他环境复现需要相应更换挂载、启动脚本和配置中的绝对路径。Job、代码和输入的访问权限需预先具备，下面的命令本身不会申请 Job。
+GPU Job 中须启用 graphics 和 compute。以下使用通用挂载点 /mnt/robodojo-workspace：在 AIHC 或容器的存储配置中，将包含 operations/ 和 dexmalsim/ 的工作区根目录以读写方式挂载到该路径。下面的命令本身不会创建挂载或申请 Job；代码、权重和资产也需要预先准备好。挂载后，在 Job 内设置：
+
+~~~bash
+export ROBODOJO_WORKSPACE=/mnt/robodojo-workspace
+test -d "$ROBODOJO_WORKSPACE/operations"
+test -d "$ROBODOJO_WORKSPACE/dexmalsim"
+~~~
 
 | 输入 | Job 中实际位置 |
 | --- | --- |
-| R06 RLinf，9140613d | /dexmal-jingxinghui-data/operations/robodojo-r06-20261203/source-rlinf |
-| R06 FXAA runtime，4ea68cf | /dexmal-jingxinghui-data/operations/robodojo-r06-20261203/aa-fix-runtime |
-| R07 RLinf 仓库，实测 e017bc1c | /dexmal-jingxinghui-data/operations/robodojo-r07-20261203/rlinf |
-| R07 runtime，1a4e539 | /dexmal-jingxinghui-data/operations/robodojo-r07-20261203/runtime |
-| dexbotic-open，8ba3940 | /dexmal-jingxinghui-data/operations/robodojo-ckpt80000-rollout-20261202/source-model |
-| policy wrapper | /dexmal-jingxinghui-data/operations/robodojo-ckpt80000-eval-20261202/policy80000.py |
-| 模型权重 | /dexmal-jingxinghui-data/operations/robodojo-ckpt80000-eval-20261202/checkpoint-80000 |
-| General pickup 资产 | /dexmal-jingxinghui-data/operations/robodojo-general-pickup-full-assets-20261202 |
+| R06 RLinf，9140613d | /mnt/robodojo-workspace/operations/robodojo-r06-20261203/source-rlinf |
+| R06 FXAA runtime，4ea68cf | /mnt/robodojo-workspace/operations/robodojo-r06-20261203/aa-fix-runtime |
+| R07 RLinf 仓库，实测 e017bc1c | /mnt/robodojo-workspace/operations/robodojo-r07-20261203/rlinf |
+| R07 runtime，1a4e539 | /mnt/robodojo-workspace/operations/robodojo-r07-20261203/runtime |
+| dexbotic-open，8ba3940 | /mnt/robodojo-workspace/operations/robodojo-ckpt80000-rollout-20261202/source-model |
+| policy wrapper | /mnt/robodojo-workspace/operations/robodojo-ckpt80000-eval-20261202/policy80000.py |
+| 模型权重 | /mnt/robodojo-workspace/operations/robodojo-ckpt80000-eval-20261202/checkpoint-80000 |
+| General pickup 资产 | /mnt/robodojo-workspace/operations/robodojo-general-pickup-full-assets-20261202 |
 
 checkpoint 的 BOS 源是 bos:/dexmal-aa-zrt-data/share/to_wq/dm/user_checkpoints/dm05_sft/dm05-1009-robodojo-sim-collection-19tasks-20261111-20261112/checkpoint-80000。模型原始训练配置在 [dexbotic-open](https://gitlab.dexmal.com/robotics/dexbotic-open/-/blob/zrt/dm_sft_20260929/playground/dm05/sft/dm05_1009_sft_robodojo_sim_amp_multi_flow_collection_19tasks_20261111.py)。wrapper 实测副本 SHA256 为 effba125b75ea8a7cf4c101d575ddebabc4baabb36adce7bebd88194d5425900；资产应包含全部 55 个 layout 及其依赖。
 
-镜像还需要恢复 Job 本地的 Python、Triton overlay 与 Kit 扩展。历史恢复脚本读取同一 PFS 中的 venv.tar、Triton wheel 和 kit.tar，并校验其 hash；它不启动 GPU 实验：
+镜像还需要恢复 Job 本地的 Python、Triton overlay 与 Kit 扩展。历史脚本使用固定的旧挂载路径，不能仅修改显示出来的路径。下面先创建路径改写工具；它从原脚本读取旧前缀，只改写副本，并把配置中的历史输出路径重定向到新运行目录。原始脚本和配置不变。
 
 ~~~bash
-bash /dexmal-jingxinghui-data/operations/robodojo-shared-world-20261201/boss/matrix-node-bootstrap-20261202/bootstrap.sh
+cat > /tmp/robodojo-relocate.py <<'PY'
+from pathlib import Path
+import re
+import shlex
+import sys
+
+source, target, mount = map(Path, sys.argv[1:4])
+run = Path(sys.argv[4]) if len(sys.argv) > 4 and sys.argv[4] else None
+script = source.read_text()
+matches = re.findall(r'^(?:root|op)=(/[^\n]+)', script, flags=re.M)
+if len(matches) != 1 or '/operations/' not in matches[0]:
+    raise SystemExit('Cannot identify the original workspace in the script')
+old_mount = matches[0].split('/operations/', 1)[0]
+if not old_mount.startswith('/') or str(mount) == '/':
+    raise SystemExit('Invalid workspace prefix')
+script = script.replace(old_mount, str(mount))
+if run is not None:
+    script, count = re.subn(r'^root=.*$', 'root=' + shlex.quote(str(run)),
+                            script, flags=re.M)
+    if count != 1 or len(sys.argv) != 7:
+        raise SystemExit('Expected one root and a source/destination YAML')
+    src_yaml, dst_yaml = map(Path, sys.argv[5:7])
+    config = src_yaml.read_text().replace(old_mount, str(mount))
+    historical_output = (re.escape(str(mount)) +
+        r'/operations/robodojo-(?:r06-20261203/attempt-4|'
+        r'codec-contract-20261202/preferred-8gpu-retry2)/run(?=/|\s|$)')
+    config = re.sub(historical_output, str(run / 'fallback-output'), config)
+    dst_yaml.write_text(config)
+target.write_text(script)
+PY
+
+base="$ROBODOJO_WORKSPACE/operations"
+bootstrap="$base/robodojo-shared-world-20261201/boss/matrix-node-bootstrap-20261202/bootstrap.sh"
+python3 /tmp/robodojo-relocate.py "$bootstrap" /tmp/robodojo-bootstrap.sh "$ROBODOJO_WORKSPACE"
+bash -n /tmp/robodojo-bootstrap.sh
+bash /tmp/robodojo-bootstrap.sh
 ~~~
 
-成功时日志包含 READY matrix venv, overlay, two Kit packages。实际版本为 Python 3.11、PyTorch 2.7.0+cu128、Triton 3.5.1、Ray 2.60.1、Transformers 5.3.0、Isaac Sim 5.1.0.0、IsaacLab 0.54.3、flash-linear-attention 0.5.2。脚本及其 archives 属于原 PFS，容器本身不保证包含它们；无原挂载时需准备等价环境和对应资产。历史 R07 环境验证日志为 bd /liuke/operations/robodojo-r07-20261203/bootstrap.log。
+恢复脚本读取工作区中的 venv.tar、Triton wheel 和 kit.tar 并校验 hash，不启动 GPU 实验。成功时日志包含 READY matrix venv, overlay, two Kit packages。实际版本为 Python 3.11、PyTorch 2.7.0+cu128、Triton 3.5.1、Ray 2.60.1、Transformers 5.3.0、Isaac Sim 5.1.0.0、IsaacLab 0.54.3、flash-linear-attention 0.5.2。容器本身不保证包含这些 archives；无原工作区时需准备等价环境和对应资产。历史 R07 环境验证日志为 bd /liuke/operations/robodojo-r07-20261203/bootstrap.log。
 
 ### R06-FXAA
 
-R06-FXAA 使用上述历史 source-rlinf 和 aa-fix-runtime，配置位于 /dexmal-jingxinghui-data/operations/robodojo-r06-20261203/config-fxaa.yaml。启动脚本会检查 checkout SHA、工作区清洁状态与 GPU 空闲情况，并拒绝复用已领取的 attempt。下面的 attempt 名称必须尚未使用：
+R06-FXAA 使用上述历史 source-rlinf 和 aa-fix-runtime。以下创建隔离目录、链接只读使用的历史 checkout，并改写脚本和配置副本；将 MY_RUN 换成尚未使用的名字：
 
 ~~~bash
-R06_ROOT=/dexmal-jingxinghui-data/operations/robodojo-r06-20261203
-bash "$R06_ROOT/run-fxaa.sh" attempt-999
+base="$ROBODOJO_WORKSPACE/operations"
+src="$base/robodojo-r06-20261203"
+run="$base/robodojo-r06-repro-MY_RUN"
+mkdir -m 700 "$run" "$run/production-fxaa-qa"
+ln -s "$src/source-rlinf" "$run/source-rlinf"
+ln -s "$src/aa-fix-runtime" "$run/aa-fix-runtime"
+cp "$src/rlinf.sha" "$run/rlinf.sha"
+cp "$src/production-fxaa-qa/runtime.sha" "$run/production-fxaa-qa/runtime.sha"
+cp "$src/memory-sampler.py" "$run/memory-sampler.py"
+python3 /tmp/robodojo-relocate.py "$src/run-fxaa.sh" "$run/run-fxaa.sh" \
+  "$ROBODOJO_WORKSPACE" "$run" "$src/config-fxaa.yaml" "$run/config-fxaa.yaml"
+bash -n "$run/run-fxaa.sh"
+bash "$run/run-fxaa.sh" attempt-1
 ~~~
 
 脚本固定每卡 2 World × 8 lane，8 个 rank 并行启动；同卡 reset 与首次冷渲染并发度为 1。使用 eager B4、50 action chunk、48 次 decision、General pickup、reset_dr_fast 和 zero-delay FXAA。脚本的 SFT80000_CHECKPOINT 指向 checkpoint-80000；配置中其他用于通用框架的 model_path 不代表当前 policy 使用 checkpoint-1250。运行后的 rollout.log、exit、phases 和 run/result.json 保存在对应 attempt 目录。要迁移到新目录，应先复制脚本并调整其中 root、输入路径、hash 文件及配置，不能让新运行覆盖旧 attempt。
@@ -129,27 +193,18 @@ R07 使用独立 World driver，每个 World 就绪后可以独立往前走，�
 
 ~~~bash
 set -euo pipefail
-base=/dexmal-jingxinghui-data/operations
+base="$ROBODOJO_WORKSPACE/operations"
 src="$base/robodojo-r07-20261203"
 run="$base/robodojo-r07-repro-MY_RUN"
 mkdir -m 700 "$run"
 git -C "$src/rlinf" worktree add --detach "$run/rlinf" e017bc1c84fc10117c1905f0f3d3a221be635bbd
 ln -s "$src/runtime" "$run/runtime"
-cp "$src/config.yaml" "$src/memory-sampler.py" "$src/start-rollout.sh" "$run/"
+cp "$src/memory-sampler.py" "$run/memory-sampler.py"
 printf '%s\n' e017bc1c84fc10117c1905f0f3d3a221be635bbd > "$run/rlinf.sha"
 printf '%s\n' 1a4e5391a7abe978959d5a3ac5a07c65bb1cb42b > "$run/runtime.sha"
-python3 - "$run/start-rollout.sh" "$run" <<'PY'
-from pathlib import Path
-import shlex
-import sys
-script = Path(sys.argv[1])
-lines = script.read_text().splitlines()
-indices = [i for i, line in enumerate(lines) if line.startswith('root=')]
-if len(indices) != 1:
-    raise SystemExit('expected exactly one root assignment')
-lines[indices[0]] = 'root=' + shlex.quote(sys.argv[2])
-script.write_text('\n'.join(lines) + '\n')
-PY
+python3 /tmp/robodojo-relocate.py "$src/start-rollout.sh" "$run/start-rollout.sh" \
+  "$ROBODOJO_WORKSPACE" "$run" "$src/config.yaml" "$run/config.yaml"
+bash -n "$run/start-rollout.sh"
 bash "$run/start-rollout.sh" attempt-1
 ~~~
 
@@ -164,3 +219,15 @@ R06 检查 attempt 目录的 exit、rollout.log 和 run/result.json。R07 检查
 有效 env-step 汇总每个 lane 实际执行的 action 数，不把 episode 提前结束后未执行的动作算进去。R06 的 rollout 时间从各 rank ready 后开始；R07 的口径从第一个 World ready 到最后一个 World 完成，因此其他 World 的剩余初始化可能与该时间重叠。分别用该边界对应的秒数计算 chunk/s 和 env-step/s，不能把 R07 的初始化重叠误认为全部初始化开销为零。
 
 两项完整实验分别使用不同的调度与图像 AA 设置；环境轨迹和成功数也会变化。一次性速度结果不保证其他机器、资源负载、驱动和资产版本相同。reset_dr_fast 不过滤不稳定初态，采集成功数量不能替代严格场景有效性检查或人工质量评估。
+
+### 实验入口脚本的位置
+
+| 内容 | 位置 | 归档状态 |
+| --- | --- | --- |
+| R06 核心 driver | [sft80000_run.sh](https://github.com/gpulost/RLinf/blob/9140613d0e81922f8e916852b7071e0cce1aa06b/examples/embodiment/tools/robodojo_matrix_adapter/sft80000_run.sh) → [sft80000_driver.py](https://github.com/gpulost/RLinf/blob/9140613d0e81922f8e916852b7071e0cce1aa06b/examples/embodiment/tools/robodojo_matrix_adapter/sft80000_driver.py) | 已提交到 gpulost/RLinf。 |
+| R07 核心 driver | [r07_coordinator.py](https://github.com/gpulost/RLinf/blob/e017bc1c84fc10117c1905f0f3d3a221be635bbd/examples/embodiment/tools/robodojo_matrix_adapter/r07_coordinator.py) 和同目录 r07_runner.py | 已提交到 gpulost/RLinf。 |
+| R06 外层启动及配置 | bd /liuke/operations/robodojo-r06-20261203/ 下的 run-fxaa.sh、config-fxaa.yaml、memory-sampler.py、rlinf.sha 和 production-fxaa-qa/runtime.sha | 当时的实验文件，仍在内部工作区，未随 fork 归档；上面的复现步骤读取这些文件。 |
+| R07 外层启动、配置及汇总 | bd /liuke/operations/robodojo-r07-20261203/ 下的 start-rollout.sh、config.yaml、memory-sampler.py、rlinf.sha、runtime.sha 和 summarize.py | 当时的实验文件，仍在内部工作区，未随 fork 归档。summarize.py 固定读取历史 attempt。 |
+| 环境恢复 | bd /liuke/operations/robodojo-shared-world-20261201/boss/matrix-node-bootstrap-20261202/ 下的 bootstrap.sh、校验文件及 kit.tar；venv.tar 和 Triton wheel 在相邻工作区 | 仅在内部工作区；档案是环境依赖，不是模型源码或 checkpoint。 |
+
+因此，只 clone 两个公开 fork 还不足以直接执行历史 R06/R07 命令；还需要上述内部实验文件、环境依赖、模型代码、checkpoint 和资产。实验入口及其绝对路径包含内部环境信息，不应直接发布到公开仓库。
