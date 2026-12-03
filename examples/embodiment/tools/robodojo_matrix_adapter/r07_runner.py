@@ -30,6 +30,25 @@ def lanes_per_world(config):
     return lanes
 
 
+def validate_topology(topology, lanes):
+    if len(topology) != 1 or topology[0].get("lanes") != lanes:
+        raise RuntimeError(f"unexpected world topology: {topology}")
+
+
+def validate_native_pool_audit(topology, lanes):
+    info = topology[0]
+    if info.get("pooled_geometry") != "native_instance":
+        raise RuntimeError("runtime did not activate native_instance geometry")
+    audit = info.get("pool_audit")
+    if not isinstance(audit, dict) or audit.get("collision_matrix_verified") is not True:
+        raise RuntimeError("native_instance pool audit missing or collision matrix not verified")
+    per_lane = audit.get("per_lane")
+    if not isinstance(per_lane, list) or len(per_lane) != lanes:
+        raise RuntimeError("native_instance pool audit has incorrect lane count")
+    if {row.get("lane") for row in per_lane if isinstance(row, dict)} != set(range(lanes)):
+        raise RuntimeError("native_instance pool audit has incorrect lane identities")
+
+
 def append_record(path, record):
     with path.open("a", encoding="utf-8") as stream:
         stream.write(json.dumps(record, default=str) + "\n")
@@ -79,9 +98,15 @@ def world_loop(rank, world, start_time, config, output, requests, stopped, cold_
         })
         env = VectorEnv(local_config, n_envs=lanes, env_seeds=list(range(lanes)))
         topology = env.world_topology()
-        if len(topology) != 1 or topology[0]["lanes"] != lanes:
-            raise RuntimeError(f"unexpected world topology: {topology}")
+        validate_topology(topology, lanes)
         env.reset()
+        # The native pool only has bound PhysX views after the first reset.
+        # Preserve the pre-reset R07 behavior for the default reference mode.
+        if local_config.get("shared_world_pooled_geometry") == "native_instance":
+            topology = env.world_topology()
+            validate_topology(topology, lanes)
+            if local_config.get("shared_world_pool_audit", False):
+                validate_native_pool_audit(topology, lanes)
         # Independent world processes share one GPU. Serialize only the first
         # texture upload and RGB capture to avoid competing cold RTX contexts.
         with cold_capture_lock:
