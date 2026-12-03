@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import atexit
 from datetime import datetime, timedelta, timezone
 import time
@@ -13,7 +14,7 @@ from sft80000_ext import register
 from matrix_contract import parse_gpu_map, validate_import_source, validate_topology
 from sft80000_config import configure
 from action_provenance import verify_action_transport
-from actor_channel_sink import close_sink, start_sink
+from actor_channel_sink import close_sink, run_cleanup, start_sink
 
 register()
 import rlinf
@@ -211,9 +212,17 @@ def run():
             (output / "init-gates" / "abort").write_text("guarded execution failed\n")
         raise
     finally:
-        try:
+        primary = sys.exc_info()[1]
+
+        def close_environments():
+            if not ray.is_initialized():
+                # RLinf's failed-worker signal handler already killed the actors and stopped Ray.
+                # Submitting to an old actor would implicitly start a different Ray session.
+                record_teardown("environment_close_unavailable", reason="ray_already_stopped")
+                if primary is None:
+                    raise RuntimeError("Ray stopped before environment close")
+                return
             if guard is not None and (output / "init-gates" / "abort").exists():
-                # These are the workers created by this local RLinf group only.
                 for group in (env, rollout):
                     for item in group.worker_info_list:
                         ray.kill(item.worker, no_restart=True)
@@ -223,15 +232,19 @@ def run():
                 record_teardown("sft_close_return", closed=closed)
                 if not closed or not all(value is True for value in closed):
                     raise RuntimeError(f"environment close did not succeed: {closed}")
-        finally:
-            try:
-                record_teardown("sink_close_start")
-                close_sink(actor_chan, sink, errors)
-                record_teardown("sink_joined", counts=counts)
-            finally:
-                record_teardown("ray_shutdown_start")
-                ray.shutdown()
-                record_teardown("ray_shutdown_return")
+
+        def close_channel():
+            record_teardown("sink_close_start")
+            close_sink(actor_chan if ray.is_initialized() else None, sink, errors)
+            record_teardown("sink_joined", counts=counts)
+
+        def stop_ray():
+            record_teardown("ray_shutdown_start")
+            ray.shutdown()
+            record_teardown("ray_shutdown_return")
+
+        run_cleanup([("environment", close_environments), ("sink", close_channel),
+                     ("ray", stop_ray)], primary, record_teardown)
 
 
 if __name__ == "__main__":

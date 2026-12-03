@@ -26,10 +26,28 @@ def start_sink(channel, counts, errors):
 
 
 def close_sink(channel, thread, errors):
-    if thread.is_alive():
+    if channel is not None and thread.is_alive():
         channel.put(_STOP)
     thread.join(timeout=30)
     if thread.is_alive():
         raise RuntimeError("actor channel sink is still running after its close message")
     if errors:
         raise RuntimeError(f"actor channel sink failed: {errors}")
+
+
+def run_cleanup(stages, primary, record):
+    """Finish every stage and keep the original workload or first cleanup failure."""
+    first_error = primary
+    if primary is not None:
+        record("workload_error", error_type=type(primary).__name__, detail=str(primary))
+    for name, cleanup in stages:
+        try:
+            cleanup()
+        except BaseException as error:
+            record("cleanup_error", stage=name, error_type=type(error).__name__, detail=str(error))
+            if first_error is None:
+                first_error = error
+            elif first_error is not error:
+                first_error.add_note(f"Cleanup failed in {name}: {type(error).__name__}: {error}")
+    if primary is None and first_error is not None:
+        raise first_error
