@@ -197,13 +197,33 @@ def register():
         original_setup = EnvWorker._setup_env_and_wrappers
         original_init = EnvWorker.init_worker
         def gated_setup(self, *args, **kwargs):
-            if os.environ.get("SFT80000_STAGGER_INIT") == "1":
-                from staggered_init import grant_wait_timeout, wait_for_grant
-                rank_timeout_s = int(os.environ.get("SFT80000_RANK_INIT_TIMEOUT_S", "3600"))
-                wait_for_grant(os.environ["MOCK_OUTPUT"], self._rank,
-                               timeout_s=grant_wait_timeout(rank_timeout_s))
-            return original_setup(self, *args, **kwargs)
+            parallel = os.environ.get("SFT80000_PARALLEL_INIT") == "1"
+            if parallel or os.environ.get("SFT80000_STAGGER_INIT") == "1":
+                from staggered_init import grant_wait_timeout, mark_rank_event, wait_for_grant
+                output = os.environ["MOCK_OUTPUT"]
+                rank_timeout = int(os.environ.get("SFT80000_RANK_INIT_TIMEOUT_S", "3600"))
+                if parallel:
+                    mark_rank_event(output, self._rank, "waiting")
+                wait_for_grant(output, self._rank, parallel=parallel,
+                               timeout_s=grant_wait_timeout(rank_timeout, rank_count=1 if parallel else 8))
+                if parallel:
+                    mark_rank_event(output, self._rank, "started")
+            wrappers = original_setup(self, *args, **kwargs)
+            if parallel:
+                mark_rank_event(output, self._rank, "constructed")
+            return wrappers
+
         def gated_init(self):
+            if os.environ.get("SFT80000_PARALLEL_INIT") == "1":
+                from staggered_init import mark_rank_event
+                output = os.environ["MOCK_OUTPUT"]
+                try:
+                    result = original_init(self)
+                except BaseException as exc:
+                    mark_rank_event(output, self._rank, "failed", error_type=type(exc).__name__)
+                    raise
+                mark_rank_event(output, self._rank, "ready")
+                return result
             result = original_init(self)
             if os.environ.get("SFT80000_STAGGER_INIT") == "1":
                 from staggered_init import mark_rank_ready

@@ -67,19 +67,21 @@ def run():
     guard = None
     try:
         stagger = os.environ.get("SFT80000_STAGGER_INIT") == "1"
-        guard = None
-        if stagger:
+        parallel = os.environ.get("SFT80000_PARALLEL_INIT") == "1"
+        if stagger or parallel:
             if smoke or task_name != "general_pickup":
-                raise ValueError("staggered initialization is for the full general_pickup workload")
-            from staggered_init import CgroupGuard, run_staggered_init
+                raise ValueError("guarded initialization is for the full general_pickup workload")
+            from staggered_init import CgroupGuard, run_parallel_init, run_staggered_init
             guard = CgroupGuard(output / "cgroup-admission.jsonl",
                                 limit_ratio=float(os.environ.get("SFT80000_CGROUP_MAX_RATIO", "0.95")))
-            guard.sample("before-model-load")
-            rollout.init_worker().wait()
-            guard.sample("after-model-load")
-            handle = env.init_worker()
-            run_staggered_init(output, handle, 8, guard,
-                               rank_timeout_s=int(os.environ.get("SFT80000_RANK_INIT_TIMEOUT_S", "3600")))
+            rank_timeout = int(os.environ.get("SFT80000_RANK_INIT_TIMEOUT_S", "3600"))
+            if parallel:
+                run_parallel_init(output, rollout, env, 8, guard, rank_timeout_s=rank_timeout)
+            else:
+                guard.sample("before-model-load")
+                rollout.init_worker().wait()
+                guard.sample("after-model-load")
+                run_staggered_init(output, env.init_worker(), 8, guard, rank_timeout_s=rank_timeout)
         else:
             a, b = rollout.init_worker(), env.init_worker()
             a.wait(); b.wait()

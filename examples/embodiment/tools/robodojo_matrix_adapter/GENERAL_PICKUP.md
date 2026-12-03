@@ -57,3 +57,13 @@ has a separate budget of eight times the rank deadline plus 300 seconds, so
 later ranks are not timed out while earlier ranks initialize. It also checks memory during
 rollout. Initialization time includes serial rank setup; rollout timing starts
 after all environments are ready. Use the same guard for both comparisons.
+
+Set `SFT80000_PARALLEL_INIT=1` to load the policy first and grant all eight
+environment ranks permission to initialize together. This flag takes precedence
+over `SFT80000_STAGGER_INIT`. The same cgroup threshold applies during model
+loading, environment startup, and rollout. The timeout bounds model loading
+and parallel environment startup separately. Each rank records its worker PID,
+UTC+8 time and monotonic timestamp in `init-gates/started-<rank>` at environment
+construction and `ready-<rank>` after cold reset. `init-gates/progress.json`
+lists ranks by milestone. The independent per-GPU reset limit still comes
+from `SFT80000_RESET_CONCURRENCY`.
