@@ -40,7 +40,8 @@ class FakeVectorEnv:
         term = np.zeros(8, dtype=bool)
         if self.steps == 1:
             term[3] = True
-        info = [{"executed_steps": 17 if term[i] else 50} for i in range(8)]
+        info = [{"executed_steps": 17 if term[i] else 50,
+                 "layout_id": i, "sim_seed": 100 + i} for i in range(8)]
         return self.get_obs(), np.zeros(8), term, np.zeros(8, dtype=bool), info
 
     def close(self, clear_cache=False):
@@ -91,6 +92,8 @@ class RunnerTest(unittest.TestCase):
                 self.assertEqual(sum(record["event"] == "decision" for record in records), 48)
                 self.assertEqual(records[2]["completed"][0]["lane"], 3)
                 self.assertEqual(records[2]["executed_steps"][3], 17)
+                self.assertEqual(records[2]["lane_infos"][0]["layout_id"], 0)
+                self.assertEqual(records[2]["lane_infos"][0]["sim_seed"], 100)
                 env = next(env for env in FakeVectorEnv.instances if env.world == 1)
                 self.assertEqual(env.reset_calls, [None, [3]])
                 self.assertTrue(env.closed)

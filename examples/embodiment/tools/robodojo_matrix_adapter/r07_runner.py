@@ -117,7 +117,7 @@ def world_loop(rank, world, start_time, config, output, requests, stopped, cold_
                 "event": "decision", "world": world_id, "decision": decision,
                 "time_monotonic": time.monotonic(), "env_seconds": time.monotonic() - start,
                 "reset_seconds": reset_seconds, "executed_steps": executed,
-                "completed": completed, "action_sha256": action_hash,
+                "completed": completed, "lane_infos": infos, "action_sha256": action_hash,
             })
         append_record(output_file, {"event": "finished", "time_monotonic": time.monotonic()})
     except BaseException as exc:
