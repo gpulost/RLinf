@@ -103,6 +103,9 @@ def run():
         if os.environ.get("SFT80000_REQUIRE_CANDIDATE_STATE_ONLY") == "1":
             from matrix_contract import validate_stateonly_candidate
             validate_stateonly_candidate(topology)
+        if os.environ.get("SFT80000_REQUIRE_DIRECT_RESET_CAPTURE") == "1":
+            from matrix_contract import validate_direct_reset_capture
+            validate_direct_reset_capture(topology)
         (output / "topology.json").write_text(json.dumps(topology, indent=2))
         ready = time.monotonic()
         env.set_global_step(0).wait(); rollout.set_global_step(0).wait()

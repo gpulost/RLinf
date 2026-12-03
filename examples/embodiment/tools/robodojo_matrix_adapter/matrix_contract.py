@@ -113,6 +113,28 @@ def validate_stateonly_candidate(ranks):
                     raise ValueError(f"rank {rank['rank']}: unexpected candidate or allocator: {world}")
 
 
+def validate_direct_reset_capture(ranks):
+    """Validate direct reset and synchronized, single-read Kit settings in every World."""
+    required = {
+        "reset_mode": "reset_dr_fast",
+        "candidate_processes": 0,
+        "prestart_candidate": False,
+        "capture_mode": "zero_delay",
+        "capture_extra_reads": 0,
+        "hydra_wait_idle": 1,
+        "hydra_render_complete_order": 1000,
+    }
+    for rank in ranks:
+        for stage in rank["stages"]:
+            for world in stage:
+                for field, expected in required.items():
+                    if world.get(field) != expected:
+                        raise ValueError(
+                            f"rank {rank['rank']} World {world.get('pid')}: "
+                            f"{field}={world.get(field)!r}, expected {expected!r}"
+                        )
+
+
 def configure_workload(cfg, worlds, lanes, reset_concurrency=None):
     if worlds not in (1, 2, 4) or lanes not in (4, 8, 16):
         raise ValueError('unsupported matrix dimensions')

@@ -106,3 +106,21 @@ def test_candidate_audit_requires_stateonly_and_default_allocator():
         altered[0]['stages'][0][1][field] = bad
         with pytest.raises(ValueError):
             validate_stateonly_candidate(altered)
+
+
+def test_direct_reset_capture_audits_kit_and_candidate_settings_in_each_world():
+    import pytest
+    from matrix_contract import validate_direct_reset_capture
+
+    world = dict(pid=101, reset_mode="reset_dr_fast", candidate_processes=0,
+                 prestart_candidate=False, capture_mode="zero_delay", capture_extra_reads=0,
+                 hydra_wait_idle=1, hydra_render_complete_order=1000)
+    other = dict(world, pid=102)
+    ranks = [{"rank": 0, "stages": [[world, other]]}]
+    validate_direct_reset_capture(ranks)
+    for field in ("reset_mode", "candidate_processes", "prestart_candidate", "capture_mode",
+                  "capture_extra_reads", "hydra_wait_idle", "hydra_render_complete_order"):
+        value = other.pop(field)
+        with pytest.raises(ValueError, match=field):
+            validate_direct_reset_capture(ranks)
+        other[field] = value
