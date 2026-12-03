@@ -25,7 +25,7 @@ R01 的 action 顺序与夹爪单位错误，吞吐仅对应当时的动作，�
 
 R06 的 DLAA、FXAA 各一轮，闭环轨迹不同。相同 rank、lane、首 episode、layout 和 simulator seed 配对的 128 个 episode 中，DLAA 成功 79 个，FXAA 成功 52 个；目前不能确定图像模式对整体成功率差异的因果贡献。R07 的独立 driver 与完整 RLinf EnvWorker 的逐轨迹等价尚未验证。
 
-证据目录均在 bd 的 /liuke/operations/ 下。
+证据目录均在 bd 的 /liuke/dexmalharness/ 下。
 
 | 编号 | 原始证据 |
 | --- | --- |
@@ -66,7 +66,7 @@ R06 的 DLAA、FXAA 各一轮，闭环轨迹不同。相同 rank、lane、首 ep
 | [gpulost/RLinf](https://github.com/gpulost/RLinf/tree/codex/r07-independent-worlds-20261203) | 基于 [PR #1930](https://github.com/RLinf/RLinf/pull/1930) 源分支 guozhen1997:feature/hetero_env_rl 的历史 head [7e9e09da](https://github.com/RLinf/RLinf/commit/7e9e09da76c40f69cf8d121bf4f820b0a07a1f24)，加入 rollout adapter、初始化和独立 World driver。R06 实测 [9140613d](https://github.com/gpulost/RLinf/commit/9140613d0e81922f8e916852b7071e0cce1aa06b)，R07 实测 [e017bc1c](https://github.com/gpulost/RLinf/commit/e017bc1c84fc10117c1905f0f3d3a221be635bbd)。后续 [2bc982ea](https://github.com/gpulost/RLinf/commit/2bc982eadb92bd444f202d8bdac2a860be67c2df) 增加初始化参数，尚未用新参数做 8 卡完整测试。 |
 | [gpulost/RoboDojo](https://github.com/gpulost/RoboDojo/tree/codex/r06-fast-reset-zero-delay-20261203) | 基于 RLinf/RoboDojo runtime 6d76a0c，并包含 RoboDojo 原项目内容。它提供 robodojo_runtime、Isaac Sim World 与数据采集 bridge。R07 实测 [1a4e539](https://github.com/gpulost/RoboDojo/commit/1a4e5391a7abe978959d5a3ac5a07c65bb1cb42b)，R06-FXAA 实测 [4ea68cf](https://github.com/gpulost/RoboDojo/commit/4ea68cf04119c6e057d004aea6c2dfa87adeaa77)。vendor 来源与补丁见仓库 robodojo_runtime/SOURCE_LOCK.txt。 |
 | [dexbotic-open](https://gitlab.dexmal.com/robotics/dexbotic-open/-/tree/codex/robodojo-80000-ae-inference-20261202) | 内部模型仓库，R06/R07 实测 commit 8ba3940a4216bd124104bfd5ad34daf9db12fc27，从 zrt/dm_sft_20260929 基线增加可选 Qwen3.5 batch 和 Action Expert velocity CUDA Graph。实测采用 eager B4、velocity graph 关闭。 |
-| [gpulost/dexmalharness](https://github.com/gpulost/dexmalharness/tree/main/projects/robodojo-policy-diagnostics) | 提供 [policy80000.py](https://github.com/gpulost/dexmalharness/blob/313a0cdcd9d2781335fd016251ef445d93072099/projects/robodojo-policy-diagnostics/checkpoint-80000/policy80000.py) 和诊断控制器；wrapper 负责三路 RGB、native state 与 action 的格式适配及反变换。实测运行副本 SHA256 与该文件一致。 |
+| [gpulost/dexmalharness](https://github.com/gpulost/dexmalharness/tree/main/operations/robodojo-policy-diagnostics) | 提供 [policy80000.py](https://github.com/gpulost/dexmalharness/blob/313a0cdcd9d2781335fd016251ef445d93072099/projects/robodojo-policy-diagnostics/checkpoint-80000/policy80000.py) 和诊断控制器；wrapper 负责三路 RGB、native state 与 action 的格式适配及反变换。实测运行副本 SHA256 与该文件一致。 |
 
 RLinf adapter 从 SFT80000_MODEL_SOURCE 加载模型仓库，从 SFT80000_WRAPPER 加载 wrapper，从 SFT80000_CHECKPOINT 加载权重。R07 的 r07_coordinator.py 位于 RLinf 仓库，启动 8 个 rank；每 rank 有两个独立 World driver 和一份共享 policy。该入口直接调用 RoboDojo VectorEnv，使用 RLinf policy adapter。
 
@@ -95,7 +95,7 @@ R05 使用 candidate 进程准备场景，R06 的 fast reset 跳过每次新建 
 
 ## 三、R06 和 R07 的复现方法
 
-实验入口和配置模板已整理到 [dexmalharness/main 的 robodojo-r06-r07-rollout 目录](https://github.com/gpulost/dexmalharness/tree/main/projects/robodojo-r06-r07-rollout)。README 是该入口的完整使用说明。归档脚本是对历史脚本的参数化整理，已做配置与离线检查，**尚未使用归档版重新进行 8 卡 rollout**；历史结果不能当作归档版的实机验证。
+实验入口和配置模板已整理到 [dexmalharness/main 的 robodojo-r06-r07-rollout 目录](https://github.com/gpulost/dexmalharness/tree/main/operations/robodojo-r06-r07-rollout)。README 是该入口的完整使用说明。归档脚本是对历史脚本的参数化整理，已做配置与离线检查，**尚未使用归档版重新进行 8 卡 rollout**；历史结果不能当作归档版的实机验证。
 
 ### 准备运行环境
 
@@ -141,7 +141,7 @@ export TRITON_WHEEL=/path/to/private/triton.whl
 export KIT_ARCHIVE=/path/to/private/kit.tar
 export KIT_FILES_MANIFEST=/path/to/private/kit-files.sha256
 export KIT_EXTENSIONS_DIR=/path/to/active/kit/extensions
-bash projects/robodojo-r06-r07-rollout/bootstrap.sh
+bash operations/robodojo-r06-r07-rollout/bootstrap.sh
 ~~~
 
 bootstrap 校验历史 archives 和 Kit 文件 hash，恢复 Python 环境及 Triton overlay，并检查 Python package 版本；它不会下载 archives 或启动 GPU 实验。它要求镜像已有 NVIDIA Vulkan ICD。实际版本包括 Python 3.11、PyTorch 2.7.0+cu128、Triton 3.5.1、Ray 2.60.1、Transformers 5.3.0、Isaac Sim 5.1.0.0 和 IsaacLab 0.54.3。
@@ -159,11 +159,11 @@ export ROBODOJO_ASSETS_ROOT="$ROBODOJO_WORKSPACE/assets"
 export SFT80000_MODEL_SOURCE="$ROBODOJO_WORKSPACE/private/dexbotic-open"
 export SFT80000_WRAPPER="$ROBODOJO_WORKSPACE/private/policy80000.py"
 export SFT80000_CHECKPOINT="$ROBODOJO_WORKSPACE/private/checkpoint-80000"
-bash projects/robodojo-r06-r07-rollout/run.sh r06-fxaa "$ROBODOJO_WORKSPACE/results/r06-new"
+bash operations/robodojo-r06-r07-rollout/run.sh r06-fxaa "$ROBODOJO_WORKSPACE/results/r06-new"
 
 export MATRIX_RLINF_ROOT="$ROBODOJO_WORKSPACE/code/rlinf-r07"
 export MATRIX_RUNTIME_ROOT="$ROBODOJO_WORKSPACE/code/robodojo-r07"
-bash projects/robodojo-r06-r07-rollout/run.sh r07 "$ROBODOJO_WORKSPACE/results/r07-new"
+bash operations/robodojo-r06-r07-rollout/run.sh r07 "$ROBODOJO_WORKSPACE/results/r07-new"
 ~~~
 
 脚本检查输入与版本，生成只替换路径的 YAML，采集 memory 样本，保存日志和 exit 状态，并设置 12 小时 timeout。R06 调用 RLinf 的 sft80000_run.sh 和 sft80000_driver.py；R07 调用 r07_coordinator.py 和 r07_runner.py。运行前请确认有足够内存、所有资源与输入齐备，且输出目录未被其他进程使用。
@@ -171,16 +171,16 @@ bash projects/robodojo-r06-r07-rollout/run.sh r07 "$ROBODOJO_WORKSPACE/results/r
 R07 的结果可用归档工具汇总；输出文件不能预先存在：
 
 ~~~bash
-python3 projects/robodojo-r06-r07-rollout/summarize_r07.py \
+python3 operations/robodojo-r06-r07-rollout/summarize_r07.py \
   "$ROBODOJO_WORKSPACE/results/r07-new" \
   --output "$ROBODOJO_WORKSPACE/results/r07-new/summary.json"
 ~~~
 
-R07 汇总工具对历史记录生成的 18 个字段已与原 summary 对照一致；原 summary 还有 6 个手工补充字段。更多输入、bootstrap 和核验说明见 [dexmalharness README](https://github.com/gpulost/dexmalharness/blob/main/projects/robodojo-r06-r07-rollout/README.md)。
+R07 汇总工具对历史记录生成的 18 个字段已与原 summary 对照一致；原 summary 还有 6 个手工补充字段。更多输入、bootstrap 和核验说明见 [dexmalharness README](https://github.com/gpulost/dexmalharness/blob/main/operations/robodojo-r06-r07-rollout/README.md)。
 
 ## 四、输出、指标与结果核对
 
-R06 检查 attempt 目录的 exit、rollout.log 和 run/result.json。R07 检查 attempt/exit 为 0、run/complete.json 的 8 个 rank 退出状态、16 个 World 的 world JSONL，以及 policy JSONL 中的 action hash。历史汇总在 bd /liuke/operations/robodojo-r07-20261203/attempt-2/summary.json，其中 16 × 48 = 768 个 World batch、6,144 个 lane decision，768/768 个 action hash 配对成功。历史 summarize.py 固定读取 attempt-2，新运行需先复制并调整输入路径，不能不改路径直接用于新结果。
+R06 检查 attempt 目录的 exit、rollout.log 和 run/result.json。R07 检查 attempt/exit 为 0、run/complete.json 的 8 个 rank 退出状态、16 个 World 的 world JSONL，以及 policy JSONL 中的 action hash。历史汇总在 bd /liuke/dexmalharness/robodojo-r07-20261203/attempt-2/summary.json，其中 16 × 48 = 768 个 World batch、6,144 个 lane decision，768/768 个 action hash 配对成功。历史 summarize.py 固定读取 attempt-2，新运行需先复制并调整输入路径，不能不改路径直接用于新结果。
 
 有效 env-step 汇总每个 lane 实际执行的 action 数，不把 episode 提前结束后未执行的动作算进去。R06 的 rollout 时间从各 rank ready 后开始；R07 的口径从第一个 World ready 到最后一个 World 完成，因此其他 World 的剩余初始化可能与该时间重叠。分别用该边界对应的秒数计算 chunk/s 和 env-step/s，不能把 R07 的初始化重叠误认为全部初始化开销为零。
 
@@ -190,9 +190,9 @@ R06 检查 attempt 目录的 exit、rollout.log 和 run/result.json。R07 检查
 
 | 内容 | 位置 | 归档状态 |
 | --- | --- | --- |
-| R06/R07 外层入口、模板、环境恢复及结果汇总 | [dexmalharness/main/projects/robodojo-r06-r07-rollout](https://github.com/gpulost/dexmalharness/tree/main/projects/robodojo-r06-r07-rollout) | 已归档为参数化脚本；使用离线检查，尚未重新进行实机 rollout。 |
+| R06/R07 外层入口、模板、环境恢复及结果汇总 | [dexmalharness/main/operations/robodojo-r06-r07-rollout](https://github.com/gpulost/dexmalharness/tree/main/operations/robodojo-r06-r07-rollout) | 已归档为参数化脚本；使用离线检查，尚未重新进行实机 rollout。 |
 | R06 核心 driver | [sft80000_run.sh](https://github.com/gpulost/RLinf/blob/9140613d0e81922f8e916852b7071e0cce1aa06b/examples/embodiment/tools/robodojo_matrix_adapter/sft80000_run.sh) → [sft80000_driver.py](https://github.com/gpulost/RLinf/blob/9140613d0e81922f8e916852b7071e0cce1aa06b/examples/embodiment/tools/robodojo_matrix_adapter/sft80000_driver.py) | 已提交到 gpulost/RLinf。 |
 | R07 核心 driver | [r07_coordinator.py](https://github.com/gpulost/RLinf/blob/e017bc1c84fc10117c1905f0f3d3a221be635bbd/examples/embodiment/tools/robodojo_matrix_adapter/r07_coordinator.py) 和同目录 r07_runner.py | 已提交到 gpulost/RLinf。 |
-| 历史原始入口和证据 | bd /liuke/operations/robodojo-r06-20261203/ 和 robodojo-r07-20261203/；环境恢复档案在内部工作区 | 保留当时的原始脚本、YAML 和结果；归档入口已参数化路径。 |
+| 历史原始入口和证据 | bd /liuke/dexmalharness/robodojo-r06-20261203/ 和 robodojo-r07-20261203/；环境恢复档案在内部工作区 | 保留当时的原始脚本、YAML 和结果；归档入口已参数化路径。 |
 
 除了这些代码，复现仍需要内部模型源码、checkpoint、assets 和环境 archives；它们不随 repository 发布。
