@@ -25,7 +25,7 @@ R01 的 action 顺序与夹爪单位错误，吞吐仅对应当时的动作，�
 
 R06 的 DLAA、FXAA 各一轮，闭环轨迹不同。相同 rank、lane、首 episode、layout 和 simulator seed 配对的 128 个 episode 中，DLAA 成功 79 个，FXAA 成功 52 个；目前不能确定图像模式对整体成功率差异的因果贡献。R07 的独立 driver 与完整 RLinf EnvWorker 的逐轨迹等价尚未验证。
 
-证据目录均在 bd 的 /liuke/dexmalharness/ 下。
+证据目录均在 bd 的 /liuke/dexmalharness/operations/ 下。
 
 | 编号 | 原始证据 |
 | --- | --- |
@@ -180,7 +180,7 @@ R07 汇总工具对历史记录生成的 18 个字段已与原 summary 对照一
 
 ## 四、输出、指标与结果核对
 
-R06 检查 attempt 目录的 exit、rollout.log 和 run/result.json。R07 检查 attempt/exit 为 0、run/complete.json 的 8 个 rank 退出状态、16 个 World 的 world JSONL，以及 policy JSONL 中的 action hash。历史汇总在 bd /liuke/dexmalharness/robodojo-r07-20261203/attempt-2/summary.json，其中 16 × 48 = 768 个 World batch、6,144 个 lane decision，768/768 个 action hash 配对成功。历史 summarize.py 固定读取 attempt-2，新运行需先复制并调整输入路径，不能不改路径直接用于新结果。
+R06 检查 attempt 目录的 exit、rollout.log 和 run/result.json。R07 检查 attempt/exit 为 0、run/complete.json 的 8 个 rank 退出状态、16 个 World 的 world JSONL，以及 policy JSONL 中的 action hash。历史汇总在 bd /liuke/dexmalharness/operations/robodojo-r07-20261203/attempt-2/summary.json，其中 16 × 48 = 768 个 World batch、6,144 个 lane decision，768/768 个 action hash 配对成功。历史 summarize.py 固定读取 attempt-2，新运行需先复制并调整输入路径，不能不改路径直接用于新结果。
 
 有效 env-step 汇总每个 lane 实际执行的 action 数，不把 episode 提前结束后未执行的动作算进去。R06 的 rollout 时间从各 rank ready 后开始；R07 的口径从第一个 World ready 到最后一个 World 完成，因此其他 World 的剩余初始化可能与该时间重叠。分别用该边界对应的秒数计算 chunk/s 和 env-step/s，不能把 R07 的初始化重叠误认为全部初始化开销为零。
 
@@ -193,6 +193,6 @@ R06 检查 attempt 目录的 exit、rollout.log 和 run/result.json。R07 检查
 | R06/R07 外层入口、模板、环境恢复及结果汇总 | [dexmalharness/main/operations/robodojo-r06-r07-rollout](https://github.com/gpulost/dexmalharness/tree/main/operations/robodojo-r06-r07-rollout) | 已归档为参数化脚本；使用离线检查，尚未重新进行实机 rollout。 |
 | R06 核心 driver | [sft80000_run.sh](https://github.com/gpulost/RLinf/blob/9140613d0e81922f8e916852b7071e0cce1aa06b/examples/embodiment/tools/robodojo_matrix_adapter/sft80000_run.sh) → [sft80000_driver.py](https://github.com/gpulost/RLinf/blob/9140613d0e81922f8e916852b7071e0cce1aa06b/examples/embodiment/tools/robodojo_matrix_adapter/sft80000_driver.py) | 已提交到 gpulost/RLinf。 |
 | R07 核心 driver | [r07_coordinator.py](https://github.com/gpulost/RLinf/blob/e017bc1c84fc10117c1905f0f3d3a221be635bbd/examples/embodiment/tools/robodojo_matrix_adapter/r07_coordinator.py) 和同目录 r07_runner.py | 已提交到 gpulost/RLinf。 |
-| 历史原始入口和证据 | bd /liuke/dexmalharness/robodojo-r06-20261203/ 和 robodojo-r07-20261203/；环境恢复档案在内部工作区 | 保留当时的原始脚本、YAML 和结果；归档入口已参数化路径。 |
+| 历史原始入口和证据 | bd /liuke/dexmalharness/operations/robodojo-r06-20261203/ 和 robodojo-r07-20261203/；环境恢复档案在内部工作区 | 保留当时的原始脚本、YAML 和结果；归档入口已参数化路径。 |
 
 除了这些代码，复现仍需要内部模型源码、checkpoint、assets 和环境 archives；它们不随 repository 发布。
