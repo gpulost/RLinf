@@ -16,6 +16,7 @@ class FakeVectorEnv:
     instances = []
 
     def __init__(self, config, n_envs, env_seeds):
+        self.config = config
         self.lanes = n_envs
         self.world = config["layout_rng_lane_offset"] // n_envs
         self.seeds = env_seeds
@@ -23,10 +24,19 @@ class FakeVectorEnv:
         self.reset_calls = []
         self.steps = 0
         self.closed = False
+        self.topology_calls = 0
         self.instances.append(self)
 
     def world_topology(self):
-        return [{"pid": 123, "lanes": self.lanes}]
+        self.topology_calls += 1
+        info = {"pid": 123, "lanes": self.lanes}
+        if self.config.get("shared_world_pooled_geometry") == "native_instance":
+            info["pooled_geometry"] = "native_instance"
+            if (self.reset_calls and self.config.get("shared_world_pool_audit")
+                    and not self.config.get("test_omit_audit")):
+                info["pool_audit"] = {"collision_matrix_verified": True,
+                                      "per_lane": [{"lane": n} for n in range(self.lanes)]}
+        return [info]
 
     def reset(self, env_idx=None, env_seeds=None):
         self.reset_calls.append(env_idx)
@@ -108,7 +118,59 @@ class RunnerTest(unittest.TestCase):
                 self.assertEqual(env.reset_calls, [None, [lanes - 1]])
                 self.assertEqual(env.offset, lanes)
                 self.assertEqual(env.seeds, list(range(lanes)))
+                self.assertEqual(env.topology_calls, 1)
                 self.assertTrue(env.closed)
+        finally:
+            for name, value in previous.items():
+                if value is None:
+                    sys.modules.pop(name, None)
+                else:
+                    sys.modules[name] = value
+
+    def test_native_audit_is_captured_after_reset_and_missing_audit_fails(self):
+        path = Path(__file__).with_name("r07_runner.py")
+        spec = importlib.util.spec_from_file_location("r07_runner", path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        package = types.ModuleType("robodojo_runtime")
+        bridge = types.ModuleType("robodojo_runtime.bridge")
+        bridge.VectorEnv = FakeVectorEnv
+        previous = {name: sys.modules.get(name) for name in
+                    ("robodojo_runtime", "robodojo_runtime.bridge")}
+        sys.modules.update({"robodojo_runtime": package, "robodojo_runtime.bridge": bridge})
+        try:
+            for audit, omit in ((True, False), (True, True), (False, False)):
+                with self.subTest(audit=audit, omit=omit), tempfile.TemporaryDirectory() as directory:
+                    FakeVectorEnv.instances = []
+                    output = Path(directory)
+                    requests = queue.Queue()
+                    stopped = threading.Event()
+                    cfg = {"shared_world_lanes_per_world": 16,
+                           "shared_world_pooled_geometry": "native_instance",
+                           "shared_world_pool_audit": audit, "test_omit_audit": omit}
+                    thread = threading.Thread(target=module.world_loop, args=(
+                        0, 0, time.monotonic() - 1, cfg, output, requests,
+                        stopped, threading.Lock()))
+                    thread.start()
+                    _, _, _, future = requests.get(timeout=10)
+                    if omit:
+                        self.assertIsInstance(future, RuntimeError)
+                        self.assertIn("pool audit missing", str(future))
+                    else:
+                        self.assertNotIsInstance(future, BaseException)
+                        stopped.set()
+                    thread.join(timeout=4)
+                    self.assertFalse(thread.is_alive())
+                    events = [json.loads(line) for line in (output / "world-00.jsonl").read_text().splitlines()]
+                    ready = [event for event in events if event["event"] == "ready"]
+                    self.assertEqual(len(ready), 0 if omit else 1)
+                    if not omit:
+                        info = ready[0]["topology"][0]
+                        self.assertEqual(info["pooled_geometry"], "native_instance")
+                        if audit:
+                            self.assertEqual(len(info["pool_audit"]["per_lane"]), 16)
+                    self.assertEqual(FakeVectorEnv.instances[0].topology_calls, 2)
+                    self.assertTrue(FakeVectorEnv.instances[0].closed)
         finally:
             for name, value in previous.items():
                 if value is None:
