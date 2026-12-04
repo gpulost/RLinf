@@ -1821,6 +1821,8 @@ def test_robodojo_init_env_defaults_eula(monkeypatch):
     env = object.__new__(robodojo_env.RoboDojoEnv)
     env.cfg = OmegaConf.create({"task_config": {"task_name": "t"}})
     env.num_envs = 1
+    env.seed_offset = 0
+    env.worker_info = object()
     env.reset_state_ids = torch.tensor([0])
     env._init_env()
 
