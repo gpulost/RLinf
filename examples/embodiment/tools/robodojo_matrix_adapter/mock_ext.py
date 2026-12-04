@@ -136,12 +136,11 @@ def register():
    if closer is not None:closer()
   return True
  def matrix_topology(self):
-  import ray
   stages=[]
   for env in self.env_list:
-   process=get_env_attr(env,'_process')
-   if process is None:raise RuntimeError('missing RoboDojoProcess for stage')
-   stages.append(ray.get(process.world_topology.remote()))
+   world_topology=get_env_attr(env,'world_topology')
+   if world_topology is None:raise RuntimeError('missing RoboDojo world_topology for stage')
+   stages.append(world_topology())
   return {'rank':self._rank,'stage_count':len(self.env_list),'stages':stages}
  EnvWorker.matrix_topology=matrix_topology
  EnvWorker.close_mock=close_mock

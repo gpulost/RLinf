@@ -1400,7 +1400,7 @@ def test_robodojo_shared_world_stage_and_auto_reset_routing(
     worker.stage_num = cfg.rollout.pipeline_stage_num
     worker.train_assignment = EnvLayout(cfg.env.train, 8, "env.train").assign(7)
     worker.model_cfg = cfg.actor.model
-    worker._worker_info = None
+    worker._worker_info = object()
     worker._accelerator_type = AcceleratorType.NO_ACCEL
     worker._timer_metrics = {}
     worker.enable_train = True
@@ -1509,6 +1509,15 @@ def test_robodojo_shared_world_stage_and_auto_reset_routing(
     assert len(set(initial[0] + initial[1] + other_ids)) == 16
 
 
+def _robodojo_fake_remote(process):
+    """Adapt a mocked Ray actor to the current VectorEnv contract."""
+    from rlinf.envs.sim.robodojo.robodojo_env import _RemoteVectorEnv
+
+    remote = _RemoteVectorEnv.__new__(_RemoteVectorEnv)
+    remote._process = process
+    return remote
+
+
 def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     monkeypatch,
 ):
@@ -1523,6 +1532,7 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     env.record_metrics = True
     env._action_perm = None
     env._state_perm = None
+    env.w1_gripper_width_m = None
     env.center_crop = False
     env.cfg = OmegaConf.create(
         {
@@ -1570,7 +1580,7 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
 
         step = Step()
 
-    env._process = FakeProcess()
+    env.venv = _robodojo_fake_remote(FakeProcess())
     monkeypatch.setattr(
         "rlinf.envs.sim.robodojo.robodojo_env.ray.get", lambda value: value
     )
@@ -1618,6 +1628,7 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     ignore_env.record_metrics = True
     ignore_env._action_perm = None
     ignore_env._state_perm = None
+    ignore_env.w1_gripper_width_m = None
     ignore_env.center_crop = False
     ignore_env.cfg = OmegaConf.create(
         {
@@ -1632,7 +1643,7 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     ignore_env._done = torch.zeros(2, dtype=torch.bool)
     ignore_env._init_metrics()
     calls["n"] = 0
-    ignore_env._process = FakeProcess()
+    ignore_env.venv = _robodojo_fake_remote(FakeProcess())
     obs_ign, rew_ign, term_ign, trunc_ign, infos_ign = ignore_env.chunk_step(
         np.zeros((2, 5, 14), dtype=np.float32)
     )
@@ -1655,6 +1666,7 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     wristless_env.record_metrics = True
     wristless_env._action_perm = None
     wristless_env._state_perm = None
+    wristless_env.w1_gripper_width_m = None
     wristless_env.center_crop = False
     wristless_env.cfg = OmegaConf.create(
         {
@@ -1669,7 +1681,7 @@ def test_robodojo_save_video_chunk_step_does_not_inflate_reward_or_overshoot(
     wristless_env._done = torch.zeros(2, dtype=torch.bool)
     wristless_env._init_metrics()
     calls["n"] = 0
-    wristless_env._process = FakeProcess()
+    wristless_env.venv = _robodojo_fake_remote(FakeProcess())
     captured: dict[str, Any] = {}
 
     def _capture_auto_reset(self, dones, final_obs, final_info):
@@ -1714,6 +1726,7 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout(
         env.record_metrics = True
         env._action_perm = None
         env._state_perm = None
+        env.w1_gripper_width_m = None
         env.center_crop = False
         env.cfg = OmegaConf.create(
             {
@@ -1753,7 +1766,7 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout(
     # save_video=False, ignore_terminations=False: natural termination at step 2 on a
     # 5-step chunk with max_episode_steps=5 must not mark truncated=True and counts 2 steps.
     env_train = _make_env(ignore_terminations=False, max_episode_steps=5)
-    env_train._process = NaturalTermProcess()
+    env_train.venv = _robodojo_fake_remote(NaturalTermProcess())
     _, _, terminations, truncations, infos = env_train.chunk_step(
         np.zeros((1, 5, 14), dtype=np.float32)
     )
@@ -1769,7 +1782,7 @@ def test_robodojo_no_video_separates_natural_termination_from_timeout(
     # advances by full chunk horizon and emits truncated=True at max_episode_steps.
     env_eval = _make_env(ignore_terminations=True, max_episode_steps=5)
     env_eval.cfg.is_eval = True
-    env_eval._process = NaturalTermProcess()
+    env_eval.venv = _robodojo_fake_remote(NaturalTermProcess())
     _, _, eval_term, eval_trunc, eval_infos = env_eval.chunk_step(
         np.zeros((1, 5, 14), dtype=np.float32)
     )
