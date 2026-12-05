@@ -18,7 +18,11 @@ import pytest
 import ray
 import torch
 
-from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv, _is_unstable_scene
+from rlinf.envs.sim.robodojo.robodojo_env import (
+    RoboDojoEnv,
+    _is_unstable_scene,
+    _RemoteVectorEnv,
+)
 
 
 class UnStableError(Exception):
@@ -95,29 +99,28 @@ def make_env(monkeypatch, errors):
     env = RoboDojoEnv.__new__(RoboDojoEnv)
     env.reset_state_ids = torch.tensor([10, 20])
     env._session_ids = None
-    env._process = MagicMock()
+    env.venv = _RemoteVectorEnv.__new__(_RemoteVectorEnv)
+    env.venv._process = MagicMock()
     env._extract_obs_image = lambda _: "observation"
     env._reset_metrics = MagicMock()
     env.update_reset_state_ids = MagicMock(
         side_effect=lambda _: setattr(env, "reset_state_ids", torch.tensor([11, 21]))
     )
-    attempts = []
 
     def get(_):
-        attempts.append(env._process.reset.remote.call_args)
         if errors:
             raise errors.pop(0)
         return []
 
     monkeypatch.setattr(ray, "get", get)
-    return env, attempts
+    return env
 
 
 @pytest.mark.parametrize("explicit", [False, True])
 def test_retry_preserves_or_replaces_seeds(monkeypatch, explicit):
-    env, _ = make_env(monkeypatch, [remote(traceback_of("UnStableError"))])
+    env = make_env(monkeypatch, [remote(traceback_of("UnStableError"))])
     env.reset(env_idx=[0], env_seeds=[10, 20] if explicit else None)
-    calls = env._process.reset.remote.call_args_list
+    calls = env.venv._process.reset.remote.call_args_list
     assert [c.kwargs["env_seeds"] for c in calls] == [
         [10, 20],
         [10, 20] if explicit else [11, 21],
@@ -130,22 +133,22 @@ def test_retry_preserves_or_replaces_seeds(monkeypatch, explicit):
 )
 def test_terminal_failure_is_never_retried(monkeypatch, name):
     failure = remote(traceback_of(name, "UnStableError: original failure"))
-    env, _ = make_env(monkeypatch, [failure])
+    env = make_env(monkeypatch, [failure])
     with pytest.raises(ray.exceptions.RayTaskError) as caught:
         env.reset()
     assert caught.value is failure
-    assert env._process.reset.remote.call_count == 1
+    assert env.venv._process.reset.remote.call_count == 1
     env.update_reset_state_ids.assert_not_called()
 
 
 def test_retryable_failure_stops_after_eight_attempts(monkeypatch):
     failures = [remote(traceback_of("UnStableError")) for _ in range(8)]
     last = failures[-1]
-    env, _ = make_env(monkeypatch, failures)
+    env = make_env(monkeypatch, failures)
     with pytest.raises(ray.exceptions.RayTaskError) as caught:
         env.reset()
     assert caught.value is last
-    assert env._process.reset.remote.call_count == 8
+    assert env.venv._process.reset.remote.call_count == 8
     assert env.update_reset_state_ids.call_count == 7
 
 
