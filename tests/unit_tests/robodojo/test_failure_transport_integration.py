@@ -21,6 +21,7 @@ from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv, _RemoteVectorEnv
 
 _STUB = '''\
 from pathlib import Path
+import sys
 
 class VectorEnv:
     supports_shared_world = True
@@ -30,7 +31,8 @@ class VectorEnv:
         self.path = Path(task_config["counter"])
         self.kind = task_config["kind"]
         if task_config.get("constructed"):
-            Path(task_config["constructed"]).touch()
+            module = sys.modules.get("robodojo_runtime.managed_assets")
+            Path(task_config["constructed"]).write_text(str(getattr(module, "__file__", "")))
 
     def reset(self, env_idx=None, env_seeds=None):
         with self.path.open("a") as out:
@@ -139,7 +141,16 @@ def test_real_owner_checks_managed_asset_tree_before_constructing_vector(stub_ro
     )
     marker = tmp_path / "constructed"
     cfg = {"counter": str(tmp_path / "counter"), "constructed": str(marker), "kind": "timeout"}
-    owner_env = {"PYTHONPATH": os.pathsep.join([str(stub_root), os.getcwd()]),
+    runtime = os.environ.get("TEST_ROBODOJO_RUNTIME")
+    worker_paths = [str(stub_root), os.getcwd()]
+    if runtime:
+        # Use the actual validator from the paired checkout and keep only the
+        # simulator bridge stubbed in this CPU-only actor.
+        worker_paths.append(runtime)
+        (stub_root / "robodojo_runtime/__init__.py").write_text(
+            "from pkgutil import extend_path\n__path__ = extend_path(__path__, __name__)\n"
+        )
+    owner_env = {"PYTHONPATH": os.pathsep.join(worker_paths),
                  "CUDA_VISIBLE_DEVICES": "", "ROBODOJO_ASSETS_ROOT": str(asset_root)}
     with tempfile.TemporaryDirectory(prefix="rd-managed-ray-", dir="/tmp") as ray_temp:
         vector = None
@@ -151,6 +162,8 @@ def test_real_owner_checks_managed_asset_tree_before_constructing_vector(stub_ro
             assert not marker.exists()
             vector = _RemoteVectorEnv({**cfg, "rigid_mass_profiles": profiles}, 1, [0], owner_env)
             assert marker.exists()
+            if runtime:
+                assert Path(marker.read_text()).resolve() == Path(runtime).resolve() / "robodojo_runtime/managed_assets.py"
         finally:
             if vector is not None:
                 vector.close(False)

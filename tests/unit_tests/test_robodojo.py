@@ -484,13 +484,37 @@ def test_shared_world_overlay_composes_for_train_and_eval(monkeypatch, tmp_path)
     env.close()
 
 
-def test_explicit_manifest_missing_task_errors_before_simulator_start(tmp_path):
+def test_explicit_manifest_missing_task_errors_before_simulator_start(tmp_path, caplog):
     cfg = _make_cfg(random_task=True)
     manifest = tmp_path / "seeds.json"
     manifest.write_text('{"other": {"success_seeds": [1]}}')
     cfg.seeds_path = str(manifest)
-    with pytest.raises(KeyError, match="is missing from seeds_path"):
+    with pytest.raises(KeyError) as caught:
         RoboDojoEnv(cfg, 1, 0, 1, None)
+    assert caught.value.args == (cfg.task_config.task_name,)
+    diagnostics = "\n".join(getattr(caught.value, "__notes__", [])) or caplog.text
+    assert "is missing from seeds_path" in diagnostics
+
+
+def test_missing_seed_key_logs_diagnostic_when_exception_has_no_add_note(tmp_path, monkeypatch, caplog):
+    class LegacyKeyError(KeyError):
+        @property
+        def add_note(self):
+            raise AttributeError("pre-3.11")
+
+    class Manifest(dict):
+        def __missing__(self, key):
+            raise LegacyKeyError(key)
+
+    manifest = tmp_path / "seeds.json"
+    manifest.write_text("{}")
+    cfg = _make_cfg(random_task=True)
+    cfg.seeds_path = str(manifest)
+    monkeypatch.setattr(mod.json, "load", lambda stream: Manifest())
+    with pytest.raises(LegacyKeyError) as caught:
+        RoboDojoEnv(cfg, 1, 0, 1, None)
+    assert caught.value.args == (cfg.task_config.task_name,)
+    assert "is missing from seeds_path" in caplog.text
 
 
 @pytest.mark.parametrize("entry", ["{}", '{"success_seeds": null}'])
@@ -623,3 +647,24 @@ def test_managed_asset_markers_fail_closed_and_official_material_config_is_allow
     cfg.write_text('{"one": {}, "one": {}}')
     with pytest.raises(ValueError, match="Duplicate key"):
         mod._validate_managed_asset_profiles(tmp_path, task)
+
+
+def test_managed_asset_validation_delegates_to_runtime(monkeypatch, tmp_path):
+    from unittest.mock import Mock
+
+    shared = types.ModuleType("robodojo_runtime.managed_assets")
+    shared.validate_managed_asset_profiles = Mock()
+    monkeypatch.setitem(sys.modules, "robodojo_runtime.managed_assets", shared)
+    cfg = {"task_name": "example"}
+    mod._validate_managed_asset_profiles(tmp_path, cfg)
+    shared.validate_managed_asset_profiles.assert_called_once_with(tmp_path, cfg)
+
+
+def test_adapter_validates_config_source_root_before_vector_creation(monkeypatch, tmp_path):
+    _install_fake_robodojo_runtime(monkeypatch)
+    monkeypatch.delenv("ROBODOJO_ASSETS_ROOT", raising=False)
+    (tmp_path / "derived-provenance.json").write_text('{"asset": {}}')
+    cfg = _make_cfg()
+    cfg.task_config.source_root = str(tmp_path)
+    with pytest.raises(ValueError, match="Incomplete managed asset tree"):
+        RoboDojoEnv(cfg, 1, 0, 1, None)

@@ -24,6 +24,8 @@ bash examples/embodiment/run_embodiment.sh robodojo_put_bottles_into_dustbin_ppo
 
 标准 adapter 在创建 World 前核对显式映射、登记的资产集合和质量回执 SHA256。Ray owner 会在自身进程中复核。缺少、错配或额外的 profile、缺失的配对清单、旧树没有授权当前任务、或质量回执内容改变均会中止启动。可信的 staging 记录和正确的数据挂载是前提，构建或移动私有树时应保留它的 `derived-provenance.json` 和 `asset-config.json`。若两份标记都已丢失，无法通过目录自动识别派生资产，需要从已验证的输入重新 staging。没有这些标记的标准官方资产树可直接使用；单独的材质选项文件也可以继续使用。
 
+RoboDojo `dd9fe2c6613542effacfffd5ad43b81ae2556679` 提供公共校验函数。RLinf driver 和 Ray owner 均调用该函数。直接使用此版 runtime 的 `VectorEnv` 或 `NativeEnv` 也会在创建 World 前检查。安装旧版 `44d565c` 时，RLinf 使用随 adapter 附带的同版本校验函数副本；直接调用旧版 runtime 需要调用方自行校验。`task_config.source_root` 在没有独立 asset root 时也纳入检查。维护兼容模块时应与固定 runtime 的 `robodojo_runtime/managed_assets.py` 逐字节比对。[公共校验实现](https://github.com/gpulost/RoboDojo/blob/dd9fe2c6613542effacfffd5ad43b81ae2556679/robodojo_runtime/managed_assets.py)
+
 ## 在 GPU 上验证 local 和 Ray adapter
 
 将 `REPO_PATH` 指向 RLinf checkout，设置 `EMBODIED_PATH="$REPO_PATH/examples/embodiment"`。在 Isaac Sim 5.1 的 Python 环境中确认可导入固定的 RLinf 和 runtime，然后提供两个新的私有输出目录。
