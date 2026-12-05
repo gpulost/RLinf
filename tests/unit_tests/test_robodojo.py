@@ -449,6 +449,7 @@ def test_shared_world_overlay_composes_for_train_and_eval(monkeypatch, tmp_path)
     root = Path(__file__).resolve().parents[2]
     monkeypatch.setenv("REPO_PATH", str(root))
     monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", str(tmp_path))
     _install_fake_robodojo_runtime(monkeypatch)
     monkeypatch.setattr(mod, "_create_curobo_configs", lambda _: None)
     overrides = [
@@ -498,3 +499,50 @@ def test_explicit_seed_manifest_errors_before_simulator_start(tmp_path, document
     cfg.seeds_path = str(manifest)
     with pytest.raises(ValueError, match=message):
         RoboDojoEnv(cfg, 1, 0, 1, None)
+
+
+@pytest.mark.parametrize(
+    "custom_reward, expected_rewards",
+    [(True, [[0.0, 2.0], [0.0, 0.0]]), (False, [[0.0, 0.75], [0.0, 0.25]])],
+)
+def test_success_within_chunk_resets_one_lane_and_preserves_reward(
+    monkeypatch, custom_reward, expected_rewards
+):
+    monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", "")
+    _install_fake_robodojo_runtime(monkeypatch)
+    cfg = _make_cfg()
+    cfg.is_eval = False
+    cfg.auto_reset = True
+    cfg.use_custom_reward = custom_reward
+    cfg.use_rel_reward = True
+    cfg.reward_coef = 2.0
+    cfg.task_config.shared_world = True
+    env = RoboDojoEnv(cfg, 2, 0, 1, None)
+    try:
+        obs, _ = env.reset()
+        initial = obs["session_ids"]
+        # The native lane succeeded at its time limit on the first action.
+        # The other lane completed both actions and is still active.
+        monkeypatch.setattr(
+            env.venv,
+            "step",
+            lambda actions: (
+                _fake_obs(2),
+                np.array([0.75, 0.25]),
+                np.array([True, False]),
+                np.array([True, False]),
+                [{"success": True, "executed_steps": 1}, {"success": False, "executed_steps": 2}],
+            ),
+        )
+        observations, rewards, terms, truncs, infos = env.chunk_step(np.zeros((2, 2, 6)))
+        assert rewards.tolist() == expected_rewards
+        assert terms.tolist() == [[False, True], [False, False]] and not truncs.any()
+        assert infos[0]["valid_action_mask"].tolist() == [[True, False], [True, True]]
+        assert infos[0]["_final_info"].tolist() == [True, False]
+        assert infos[0]["final_observation"]["session_ids"] == initial
+        assert infos[0]["final_observation"]["current_action_steps"].tolist() == [1, 2]
+        assert observations[0]["session_ids"][0] != initial[0]
+        assert observations[0]["session_ids"][1] == initial[1]
+        assert observations[0]["current_action_steps"].tolist() == [0, 2]
+    finally:
+        env.close()
