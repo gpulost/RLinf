@@ -18,6 +18,41 @@ bash examples/embodiment/run_embodiment.sh robodojo_put_bottles_into_dustbin_ppo
 
 固定 eval 回放需另外传入 `env.eval.task_config.random=false` 和 `env.eval.seeds_path=/absolute/path/to/seeds.json`。例如，`{"insert_key":{"success_seeds":[0,1]}}` 选择该任务在所选 `eval_seed` 下按文件数字后缀排序后的第 0、1 项。请按实际安装的 layout 池核对索引。原 bottles benchmark 的内置清单只列出 `put_bottles_into_dustbin`。名字带 `_random` 的 task 也可以固定回放。
 
+fast reset 在 `random=true` 时会从完整 layout 池中抽样。若此时为当前任务提供非空 `success_seeds`，adapter 会在创建 simulator 前报错并给出两种可用配置。回放模式接受非负整数索引。旧版转换会把 JSON 的 `0.9` 读为索引 0，把 `true` 读为索引 1。迁移这类清单时请按已安装的 layout 核对实际意图并填写相应整数。RLinf 先按环境的 base seed 打乱清单，再按 worker 和 group 分配。每个 worker 都需要有足够索引组成一批完整的 group。
+
+### 标准 PPO 入口的显式材质和质量配置
+
+可以把私有选项放在 Hydra 配置目录的 `assets/approved.yaml`，通过标准 launcher 传给 train 和 eval。下方给出两个映射的格式。替换示例逻辑路径，仅保留本次任务授权的字段。材质名称取自已经验证并选定的 export，质量配置中的每个逻辑路径及其 source、receipt 必须和该树的 staging 记录一致。
+
+```yaml
+mdl_export_overrides:
+  'Assets/Material/example.mdl': ${oc.env:APPROVED_MDL_EXPORT}
+rigid_mass_profiles:
+  'Assets/Object/example/object.usdz':
+    source: ${oc.env:APPROVED_SOURCE}
+    receipt: ${oc.env:APPROVED_RECEIPT}
+```
+
+将 `PRIVATE_CONFIG` 指向包含 `assets/` 的目录，`ROBODOJO_ASSETS_ROOT` 指向实际要在 worker 中使用的树。以下命令让 train 随机抽样，eval 按所选任务的清单回放，并在每个 epoch 后执行 eval。
+
+```bash
+bash examples/embodiment/run_embodiment.sh robodojo_put_bottles_into_dustbin_ppo_openpi_pi05 ALOHA \
+  +env@env.train=robodojo_shared_world_fastreset \
+  +env@env.eval=robodojo_shared_world_fastreset \
+  "+robodojo_task=$ROBODOJO_TASK" \
+  +assets@env.train.task_config=approved \
+  +assets@env.eval.task_config=approved \
+  env.eval.task_config.random=false \
+  "env.eval.seeds_path=$REPLAY_MANIFEST" \
+  "actor.model.model_path=$POLICY_CHECKPOINT" \
+  runner.val_check_interval=1 \
+  --config-dir "$PRIVATE_CONFIG"
+```
+
+在命令末尾追加 `--cfg job --resolve` 可查看两个 split 的实际配置。省略 `+assets@...` 使用对应 split 的默认资产选项。一个 split 中每个 World 都继承相同任务、资产映射和 eval seed；lane 各自保留 episode 和 reset 状态。
+
+CPU 回归测试 `tests/unit_tests/robodojo/test_fastreset_ppo_launcher.py` 调用上述 shell launcher，以 `--cfg job --resolve --package env` 读取正式训练脚本输出，并逐项比对两个 split 的任务、模式、清单路径、材质和质量映射。另在 runtime `dd9fe2c` 上用后缀为 2、8、17、42 的四个临时 layout 文件核对了 `SeedManager` 和 `SharedWorld.reset`。回放索引 1 和 3 实际读取后缀 8 和 42。两种随机配置（无清单，或清单内 `success_seeds: null`）在相同 RNG 初态下均抽到索引 3、3，两个 lane 的 simulation seed 分别为 716771499 和 301508528。这次 CPU 检查在应用物理状态和获取相机图像处使用测试替身。
+
 ## 条件资产树的质量配置
 
 使用已派生 collider 的资产树时，请在对应 train 或 eval 的 `task_config.rigid_mass_profiles` 中明确填写完整映射。v1 树使用树内 `asset-config.json` 的顶层 `rigid_mass_profiles`；legacy 树使用当前任务名下的同名字段。如果同一树用于 train 和 eval，两个 split 均要配置。每个逻辑资产都需要该树登记的绝对 `source` 和 `receipt` 路径。这些路径须在执行 staging 和使用该树的 worker 挂载命名空间中一致。

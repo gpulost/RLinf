@@ -385,6 +385,25 @@ def task_config_for_instance(task_config, seed_offset: int, num_envs: int) -> di
     return config
 
 
+def _validate_fastreset_replay_seeds(task_config: DictConfig, seeds: Any) -> None:
+    if not task_config.get("shared_world", False) or (
+        task_config.get("shared_world_reset_mode") != "reset_dr_fast"
+    ):
+        return
+    if not isinstance(seeds, list) or any(
+        type(seed) is not int or seed < 0 for seed in seeds
+    ):
+        raise ValueError(
+            "Fast reset success_seeds must be a list of nonnegative integer layout indices."
+        )
+    if seeds and task_config.get("random", False):
+        raise ValueError(
+            "Fast reset samples new layouts when task_config.random=true. "
+            "Set task_config.random=false to replay the nonempty success_seeds "
+            "list, or set seeds_path=null to sample from the full layout pool."
+        )
+
+
 class RoboDojoEnv(gym.Env):
     """Own a runtime bridge and expose RoboTwin-style rollout operations.
 
@@ -491,6 +510,7 @@ class RoboDojoEnv(gym.Env):
                 raise
             seeds = task_seeds.get("success_seeds")
             if seeds is not None:
+                _validate_fastreset_replay_seeds(self.cfg.task_config, seeds)
                 self.success_seeds = partition_success_seeds(
                     torch.as_tensor(seeds, dtype=torch.long),
                     base_seed=self.base_seed,

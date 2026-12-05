@@ -518,12 +518,16 @@ def test_missing_seed_key_logs_diagnostic_when_exception_has_no_add_note(tmp_pat
 
 
 @pytest.mark.parametrize("entry", ["{}", '{"success_seeds": null}'])
-def test_seed_manifest_optional_list_preserves_random_mode(tmp_path, monkeypatch, entry):
+@pytest.mark.parametrize("fast_reset", [True, False])
+def test_seed_manifest_optional_list_preserves_random_mode(tmp_path, monkeypatch, entry, fast_reset):
     _install_fake_robodojo_runtime(monkeypatch)
     monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", "")
     manifest = tmp_path / "seeds.json"
     manifest.write_text('{"put_bottles_into_dustbin":' + entry + "}")
     cfg = _make_cfg(random_task=True)
+    if fast_reset:
+        cfg.task_config.shared_world = True
+        cfg.task_config.shared_world_reset_mode = "reset_dr_fast"
     cfg.seeds_path = str(manifest)
     env = RoboDojoEnv(cfg, 1, 0, 1, None)
     assert env.success_seeds is None
@@ -531,6 +535,37 @@ def test_seed_manifest_optional_list_preserves_random_mode(tmp_path, monkeypatch
     cfg.task_config.random = False
     with pytest.raises(ValueError, match="env.seeds_path must list them"):
         RoboDojoEnv(cfg, 1, 0, 1, None)
+
+
+def test_fastreset_replay_manifest_never_silently_changes_layout(tmp_path, monkeypatch):
+    _install_fake_robodojo_runtime(monkeypatch)
+    monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", "")
+    cfg = _make_cfg()
+    cfg.task_config.shared_world = True
+    cfg.task_config.shared_world_reset_mode = "reset_dr_fast"
+    manifest = tmp_path / "seeds.json"
+    cfg.seeds_path = str(manifest)
+    manifest.write_text('{"put_bottles_into_dustbin":{"success_seeds":[9,3]}}')
+    with pytest.raises(ValueError, match="random=false to replay"):
+        RoboDojoEnv(cfg, 2, 0, 1, None)
+    cfg.task_config.random = False
+    env = RoboDojoEnv(cfg, 2, 0, 1, None)
+    assert sorted(env.venv.env_seeds) == [3, 9]
+    env.close()
+    for invalid in ("[0.9]", "[true]", "[-1]", "[[0]]", "0"):
+        manifest.write_text('{"put_bottles_into_dustbin":{"success_seeds":' + invalid + "}}")
+        with pytest.raises(ValueError, match="nonnegative integer layout indices"):
+            RoboDojoEnv(cfg, 1, 0, 1, None)
+
+    # Candidate and independent World users keep their existing manifest contract.
+    manifest.write_text('{"put_bottles_into_dustbin":{"success_seeds":[0.9,true]}}')
+    cfg.task_config.random = True
+    for shared, mode in [(False, "reset_dr_fast"), (True, "candidate")]:
+        cfg.task_config.shared_world = shared
+        cfg.task_config.shared_world_reset_mode = mode
+        env = RoboDojoEnv(cfg, 2, 0, 1, None)
+        assert sorted(env.venv.env_seeds) == [0, 1]
+        env.close()
 
 
 @pytest.mark.parametrize(
