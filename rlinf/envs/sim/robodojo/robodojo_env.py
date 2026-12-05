@@ -492,6 +492,7 @@ class RoboDojoEnv(gym.Env):
                 "ISAAC_PATH",
                 "EXP_PATH",
                 "CARB_APP_PATH",
+                "ROBODOJO_ISAAC_MDL_CACHE",
             )
             if key in os.environ
         }
