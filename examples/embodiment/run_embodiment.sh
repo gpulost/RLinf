@@ -57,4 +57,5 @@ CMD=(
     "$@"
 )
 echo "${CMD[*]}" > "${MEGA_LOG_FILE}"
+set -o pipefail
 "${CMD[@]}" 2>&1 | tee -a "${MEGA_LOG_FILE}"
