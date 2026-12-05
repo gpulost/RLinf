@@ -200,6 +200,14 @@ def _create_curobo_configs(assets_path: str) -> None:
                 temporary.unlink()
 
 
+def _check_startup_retry_support(vector_type, config):
+    enabled = config.get("shared_world_startup_retry", False)
+    if type(enabled) is not bool:
+        raise ValueError("shared_world_startup_retry must be a boolean")
+    if enabled and getattr(vector_type, "supports_shared_world_startup_retry", False) is not True:
+        raise RuntimeError("The installed RoboDojo runtime does not support shared_world_startup_retry")
+
+
 @ray.remote(
     num_cpus=1, num_gpus=0, max_concurrency=1, max_restarts=0, max_task_retries=0
 )
@@ -213,6 +221,7 @@ class RoboDojoProcess:
     def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
         from robodojo_runtime.bridge import VectorEnv
 
+        _check_startup_retry_support(VectorEnv, task_config)
         _validate_managed_asset_profiles(_runtime_asset_root(task_config), task_config)
         if (
             task_config.get("shared_world", False)
@@ -549,6 +558,7 @@ class RoboDojoEnv(gym.Env):
                 os.environ["ROBODOJO_ASSETS_ROOT"] = resolved_assets
             from robodojo_runtime.bridge import VectorEnv
 
+            _check_startup_retry_support(VectorEnv, task_config)
             if resolved_assets is None:
                 _validate_managed_asset_profiles(_runtime_asset_root(task_config), task_config)
             self.venv = VectorEnv(

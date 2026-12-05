@@ -39,6 +39,12 @@ bash examples/embodiment/run_embodiment.sh \
 
 历史单卡 GPU 小样本固定在 runtime `cde3197`，1 World × 1 lane，每次 2-action chunk，预热 3 次后各测 10 次。Ray adapter step（含 observation）平均耗时为关闭 gate 201.30 ms、开启 210.26 ms，增加约 4.45%。这组数据来自较早的完整日志模式；当前 rolling 配置的 PPO 吞吐尚无实测。另有真实 Isaac Sim 5.1 GPU 测试在 `3cc4f92` 验证了滚动日志和故障传播。[固定 GPU 实验记录](https://github.com/gpulost/dexmalharness/blob/be799d7b5ee87b364d901f276937ea533d453e22/operations/robodojo-kit-stream-diagnostic-20261205/README.md)
 
+### 首次 observation 前的一次恢复
+
+需要恢复启动故障时，使用上面的 rolling 配置，为 train 和 eval 分别追加 `env.train.task_config.shared_world_startup_retry=true` 和 `env.eval.task_config.shared_world_startup_retry=true`。默认关闭。将 `runner.logger.log_path` 和 `ROBODOJO_WORLD_LOG_ROOT` 指向实际 worker 可写的私有持久化目录，前者路径不含空格。每次尝试的每个 World 都获得独立原生 Kit 文件及 rolling 日志目录。
+
+runtime 最多重建一次整个向量。触发条件包括特定启动、首次全量 reset 或首帧 timeout，以及符合完整监控证据的单条 Kit Error。原进程及其子进程须全部回收，每个 World 的 stdout、stderr 和原生 Kit 文件须通过核验。random 模式要求给定 `layout_rng_seed`，重放使用原始 lane 顺序和 seed。部分 reset、第二次 reset、topology/seed 查询、首次 observation 交付以及开始执行 action 都会关闭恢复窗口。训练期间异常仍通过原调用返回。成功 rollout 的原生文件需要在退出后单独审核。[配对 runtime 的完整恢复条件](https://github.com/gpulost/RoboDojo/blob/bdf71d4/docs/shared-world-initialization-budget.md#replacing-an-initial-world)
+
 ### 标准 PPO 入口的显式材质和质量配置
 
 可以把私有选项放在 Hydra 配置目录的 `assets/approved.yaml`，通过标准 launcher 传给 train 和 eval。下方给出两个映射的格式。替换示例逻辑路径，仅保留本次任务授权的字段。材质名称取自已经验证并选定的 export，质量配置中的每个逻辑路径及其 source、receipt 必须和该树的 staging 记录一致。

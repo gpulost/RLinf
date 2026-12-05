@@ -168,3 +168,30 @@ def test_real_owner_checks_managed_asset_tree_before_constructing_vector(stub_ro
             if vector is not None:
                 vector.close(False)
             ray.shutdown()
+
+
+def test_opt_in_startup_retry_requires_capable_local_runtime(stub_root):
+    from omegaconf import OmegaConf
+
+    env = RoboDojoEnv.__new__(RoboDojoEnv)
+    env.cfg = OmegaConf.create({"task_config": {"shared_world_startup_retry": True}})
+    env.seed_offset = 0
+    env.num_envs = 2
+    env.reset_state_ids = torch.tensor([0, 1])
+    env.worker_info = None
+    with pytest.raises(RuntimeError, match="does not support shared_world_startup_retry"):
+        env._init_env()
+
+
+def test_opt_in_startup_retry_requires_capable_actor_runtime(stub_root):
+    assert not ray.is_initialized()
+    with tempfile.TemporaryDirectory(prefix="rd-startup-check-", dir="/tmp") as ray_temp:
+        try:
+            ray.init(address="local", num_cpus=2, num_gpus=0, include_dashboard=False,
+                     _temp_dir=ray_temp, logging_level="ERROR")
+            with pytest.raises(ray.exceptions.RayActorError, match="does not support shared_world_startup_retry"):
+                _RemoteVectorEnv({"shared_world_startup_retry": True}, 2, [0, 1], {
+                    "PYTHONPATH": os.pathsep.join([str(stub_root), os.getcwd()]), "CUDA_VISIBLE_DEVICES": "",
+                })
+        finally:
+            ray.shutdown()

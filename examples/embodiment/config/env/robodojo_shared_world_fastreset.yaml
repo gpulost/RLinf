@@ -9,6 +9,7 @@ task_config:
   shared_world_pooled_geometry: native_instance
   shared_world_reset_mode: reset_dr_fast
   shared_world_capture_mode: zero_delay
+  shared_world_startup_retry: false
   shared_world_camera_timeout_s: 900
   shared_world_timeouts:
     startup: 900
