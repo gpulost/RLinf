@@ -1,0 +1,117 @@
+# Copyright 2026 The RLinf Authors.
+# SPDX-License-Identifier: Apache-2.0
+"""CPU-only failure propagation through RoboDojoEnv and a real Ray actor.
+
+The VectorEnv is a test double; no Isaac, runtime supervisor, EnvWorker or
+training runner is exercised. The counter is external to the actor so a retry
+cannot be hidden by an actor restart.
+"""
+
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+import ray
+import torch
+
+from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv, _RemoteVectorEnv
+import rlinf.envs.sim.robodojo.robodojo_env as _adapter_module
+
+
+_STUB = '''\
+from pathlib import Path
+
+class VectorEnv:
+    supports_shared_world = True
+    supports_shared_world_groups = True
+
+    def __init__(self, task_config, n_envs, env_seeds):
+        self.path = Path(task_config["counter"])
+        self.kind = task_config["kind"]
+
+    def reset(self, env_idx=None, env_seeds=None):
+        with self.path.open("a") as out:
+            out.write("reset\\n")
+        if self.kind == "timeout":
+            error = TimeoutError("injected world timeout")
+        else:
+            error = RuntimeError("Traceback (most recent call last):\\n"
+                                 "  File \\\"worker.py\\\", line 1, in reset\\n"
+                                 "    raise error\\n"
+                                 "_CandidateUnstable: injected")
+        error.robodojo_failure = {"phase": "reset", "category": "worker_error",
+                                  "state_invalid": True, "cleanup_status": "completed",
+                                  "kit_severity": "unknown"}
+        raise error
+
+    def close(self, clear_cache=True):
+        pass
+'''
+
+
+@pytest.fixture
+def stub_root(tmp_path, monkeypatch):
+    root = tmp_path / "stub"
+    package = root / "robodojo_runtime"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
+    (package / "bridge.py").write_text(_STUB)
+    monkeypatch.syspath_prepend(str(root))
+    for module in ("robodojo_runtime.bridge", "robodojo_runtime"):
+        monkeypatch.delitem(sys.modules, module, raising=False)
+    yield root
+    for module in ("robodojo_runtime.bridge", "robodojo_runtime"):
+        sys.modules.pop(module, None)
+
+
+def _make_adapter(vector):
+    env = RoboDojoEnv.__new__(RoboDojoEnv)
+    env.venv = vector
+    env.reset_state_ids = torch.tensor([0, 1])
+    env._session_ids = None
+    return env
+
+
+@pytest.mark.parametrize("kind", ["timeout", "candidate"])
+def test_local_invalid_reset_is_propagated_once(stub_root, tmp_path, kind):
+    from robodojo_runtime.bridge import VectorEnv
+
+    counter = tmp_path / "local-counter"
+    vector = VectorEnv({"counter": str(counter), "kind": kind}, 2, [0, 1])
+    with pytest.raises((RuntimeError, TimeoutError)) as caught:
+        _make_adapter(vector).reset(env_seeds=[0, 1])
+    assert caught.value.robodojo_failure["state_invalid"] is True
+    assert counter.read_text().splitlines() == ["reset"]
+
+
+@pytest.mark.parametrize("kind", ["timeout", "candidate"])
+def test_real_ray_actor_invalid_reset_is_propagated_once(stub_root, tmp_path, monkeypatch, kind):
+    if os.environ.get("TEST_RLINF_ROOT"):
+        assert Path(_adapter_module.__file__).is_relative_to(Path(os.environ["TEST_RLINF_ROOT"]))
+    assert not ray.is_initialized(), "test requires its own process and Ray session"
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    counter = tmp_path / "ray-counter"
+    # Put the stub on the actor's explicit runtime_env path, without changing
+    # the installed runtime or transmitting datasets or model weights.
+    env_vars = {"PYTHONPATH": os.pathsep.join([str(stub_root), os.getcwd()]),
+                "CUDA_VISIBLE_DEVICES": ""}
+    with tempfile.TemporaryDirectory(prefix="rd-failure-ray-", dir="/tmp") as ray_temp:
+        vector = None
+        try:
+            ray.init(address="local", num_cpus=2, num_gpus=0, include_dashboard=False,
+                     _temp_dir=ray_temp, logging_level="ERROR")
+            vector = _RemoteVectorEnv({"counter": str(counter), "kind": kind}, 2, [0, 1], env_vars)
+            with pytest.raises(ray.exceptions.RayTaskError) as caught:
+                _make_adapter(vector).reset(env_seeds=[0, 1])
+            cause = caught.value.cause
+            assert isinstance(cause, TimeoutError if kind == "timeout" else RuntimeError)
+            assert cause.robodojo_failure["state_invalid"] is True
+            assert counter.read_text().splitlines() == ["reset"]
+        finally:
+            try:
+                if vector is not None:
+                    vector.close(False)
+            finally:
+                ray.shutdown()
