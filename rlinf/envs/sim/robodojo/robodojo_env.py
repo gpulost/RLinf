@@ -450,19 +450,31 @@ class RoboDojoEnv(gym.Env):
         self._current_seed_index = 0
         if self.cfg.get("seeds_path") is not None:
             with open(self.cfg.seeds_path) as stream:
-                seeds = json.load(stream)[self.task_name].get("success_seeds")
-            if seeds is not None:
-                self.success_seeds = partition_success_seeds(
-                    torch.as_tensor(seeds, dtype=torch.long),
-                    base_seed=self.base_seed,
-                    seed_offset=self.seed_offset,
-                    total_num_processes=self.total_num_processes,
-                    num_group=self.num_group,
+                manifest = json.load(stream)
+            if not isinstance(manifest, dict) or self.task_name not in manifest:
+                raise ValueError(
+                    f"Task {self.task_name!r} is missing from seeds_path={self.cfg.seeds_path!r}. "
+                    "Supply a manifest for this task, or explicitly use seeds_path=null "
+                    "with task_config.random=true for random layouts."
                 )
-                if not self.success_seeds.numel():
-                    raise ValueError(
-                        "Not enough success seeds for this worker's groups."
-                    )
+            entry = manifest[self.task_name]
+            seeds = entry.get("success_seeds") if isinstance(entry, dict) else None
+            if not isinstance(seeds, list) or not seeds or any(
+                type(seed) is not int or seed < 0 for seed in seeds
+            ):
+                raise ValueError(
+                    f"Task {self.task_name!r} in {self.cfg.seeds_path!r} requires "
+                    "a nonempty success_seeds list of nonnegative integers."
+                )
+            self.success_seeds = partition_success_seeds(
+                torch.as_tensor(seeds, dtype=torch.long),
+                base_seed=self.base_seed,
+                seed_offset=self.seed_offset,
+                total_num_processes=self.total_num_processes,
+                num_group=self.num_group,
+            )
+            if not self.success_seeds.numel():
+                raise ValueError("Not enough success seeds for this worker's groups.")
         if not self.cfg.task_config.get("random", False) and self.success_seeds is None:
             raise ValueError(
                 "task_config.random=False replays saved layouts with ids 0..N-1, "

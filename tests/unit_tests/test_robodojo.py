@@ -438,3 +438,63 @@ def test_robodojo_in_process_never_retries_invalid_vector(monkeypatch):
     assert caught.value.robodojo_failure["state_invalid"] is True
     assert len(env.venv.reset_calls) == 1
     env.close(clear_cache=False)
+
+
+def test_shared_world_overlay_composes_for_train_and_eval(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from hydra import compose, initialize_config_dir
+    from omegaconf.errors import InterpolationKeyError
+
+    root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("REPO_PATH", str(root))
+    monkeypatch.setenv("EMBODIED_PATH", str(root / "examples/embodiment"))
+    _install_fake_robodojo_runtime(monkeypatch)
+    monkeypatch.setattr(mod, "_create_curobo_configs", lambda _: None)
+    overrides = [
+        "+env@env.train=robodojo_shared_world_fastreset",
+        "+env@env.eval=robodojo_shared_world_fastreset",
+    ]
+    with initialize_config_dir(
+        config_dir=str(root / "examples/embodiment/config"), version_base=None
+    ):
+        name = "robodojo_put_bottles_into_dustbin_ppo_openpi_pi05"
+        missing = compose(config_name=name, overrides=overrides)
+        with pytest.raises(InterpolationKeyError):
+            _ = missing.env.train.task_config.task_name
+        cfg = compose(config_name=name, overrides=[*overrides, "+robodojo_task=insert_key"])
+    for split in (cfg.env.train, cfg.env.eval):
+        assert split.task_config.task_name == "insert_key"
+        assert split.task_config.random is True and split.seeds_path is None
+        assert split.total_num_envs == split.task_config.shared_world_lanes_per_world == 2
+        assert split.task_config.shared_world_reset_mode == "reset_dr_fast"
+        assert split.task_config.shared_world_timeouts.call > split.task_config.shared_world_camera_timeout_s
+        env = RoboDojoEnv(split, 2, 0, 1, None)
+        assert env.venv.task_config["layout_rng_seed"] == split.seed
+        env.close()
+    cfg.env.eval.task_config.random = False
+    with pytest.raises(ValueError, match="env.seeds_path"):
+        RoboDojoEnv(cfg.env.eval, 2, 0, 1, None)
+    manifest = tmp_path / "replay.json"
+    manifest.write_text('{"insert_key": {"success_seeds": [0, 2]}}')
+    cfg.env.eval.seeds_path = str(manifest)
+    env = RoboDojoEnv(cfg.env.eval, 2, 0, 1, None)
+    assert sorted(env.venv.env_seeds) == [0, 2]
+    env.close()
+
+
+@pytest.mark.parametrize(
+    "document, message",
+    [
+        ('{"other": {"success_seeds": [1]}}', "is missing from seeds_path"),
+        ('{"put_bottles_into_dustbin": {}}', "nonempty success_seeds"),
+        ('{"put_bottles_into_dustbin": {"success_seeds": [1.2]}}', "nonnegative integers"),
+    ],
+)
+def test_explicit_seed_manifest_errors_before_simulator_start(tmp_path, document, message):
+    cfg = _make_cfg(random_task=True)
+    manifest = tmp_path / "seeds.json"
+    manifest.write_text(document)
+    cfg.seeds_path = str(manifest)
+    with pytest.raises(ValueError, match=message):
+        RoboDojoEnv(cfg, 1, 0, 1, None)
