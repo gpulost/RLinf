@@ -1,8 +1,8 @@
-# Shared World fast reset in RLinf
+# 在 RLinf 中运行 RoboDojo Shared World fast reset
 
-This Hydra overlay runs two ARX-X5 lanes per World. Both lanes use the task selected by the caller. Each lane draws its own saved layout and simulation seed from the specified eval seed directory. The runtime must support `reset_dr_fast`; the measured version is RoboDojo `44d565ced6c4c8f88a39a1295e8b68d1237619dc`.
+本配置按任务名启动一个 World，默认由两个 ARX-X5 lane 共享。两个 lane 运行同一任务，各自从指定 eval seed 的目录抽取保存的 layout 和 simulation seed。验证使用 RoboDojo runtime `44d565ced6c4c8f88a39a1295e8b68d1237619dc`。[Runtime 版本](https://github.com/gpulost/RoboDojo/commit/44d565ced6c4c8f88a39a1295e8b68d1237619dc)
 
-From the RLinf checkout, set `ROBODOJO_ASSETS_ROOT` to the authorized directory containing `Assets/`, and set `ROBODOJO_ISAAC_MDL_CACHE` to the verified material cache if required by the task. Use paths that resolve in the simulator worker. With an installed model and its matching normalization statistics, the normal launcher accepts the overlay for both train and eval.
+在 RLinf checkout 设置 `ROBODOJO_ASSETS_ROOT`，指向含 `Assets/` 的授权目录。任务依赖材质缓存时，设置 `ROBODOJO_ISAAC_MDL_CACHE`。两条路径均须在实际 simulator worker 中可读。准备与训练配置相符的 checkpoint 和 normalization statistics 后，可在标准 PPO 入口为 train 和 eval 追加同一份 Hydra 配置。
 
 ```bash
 bash examples/embodiment/run_embodiment.sh robodojo_put_bottles_into_dustbin_ppo_openpi_pi05 ALOHA \
@@ -12,13 +12,15 @@ bash examples/embodiment/run_embodiment.sh robodojo_put_bottles_into_dustbin_ppo
   actor.model.model_path="$POLICY_CHECKPOINT"
 ```
 
-Set `env.train.task_config.layout_rng_seed` and `env.eval.task_config.layout_rng_seed` separately if those streams should differ. Each defaults to its environment's `seed`. Choose a topology with a multiple of two lanes per stage. The inherited `use_custom_reward=true` pays the configured relative success reward. To return native task rewards, set `env.train.use_custom_reward=false` or its eval counterpart.
+示例使用 `insert_key`。替换 `robodojo_task` 即可选择已安装的其他任务。根据任务输入准备官方资源或显式条件资源。固定版本的 GPU 矩阵中，51 个配置使用官方输入，另有 3 个配置需要显式材质或派生物理输入。[逐任务条件和复现入口](https://github.com/gpulost/dexmalharness/tree/main/operations/robodojo-phase1-task-matrix-20261204)
 
-For fixed eval replay, also pass `env.eval.task_config.random=false` and `env.eval.seeds_path=/absolute/path/to/seeds.json`. A minimal manifest for this example is `{"insert_key":{"success_seeds":[0,1]}}`. Indices refer to positions in that task's numerically sorted saved-layout inventory for the selected `env.eval.task_config.eval_seed`. Check them against the installed corpus. The original bottles benchmark's bundled manifest lists only `put_bottles_into_dustbin`. A task name ending in `_random` identifies a task configuration and can still be used with fixed replay.
+每个 stage 的环境数应为每个 World 的 lane 数的整数倍。`layout_rng_seed` 默认跟随各自环境的 `seed`，可分别覆盖 `env.train.task_config.layout_rng_seed` 和 `env.eval.task_config.layout_rng_seed` 来区分两个随机流。基础 PPO 配置使用 `use_custom_reward=true`，按相对成功奖励计分。要获取 native task reward，可将对应 split 的 `use_custom_reward` 设为 `false`。
 
-## GPU smoke without a checkpoint
+固定 eval 回放需另外传入 `env.eval.task_config.random=false` 和 `env.eval.seeds_path=/absolute/path/to/seeds.json`。例如，`{"insert_key":{"success_seeds":[0,1]}}` 选择该任务在所选 `eval_seed` 下按文件数字后缀排序后的第 0、1 项。请按实际安装的 layout 池核对索引。原 bottles benchmark 的内置清单只列出 `put_bottles_into_dustbin`。名字带 `_random` 的 task 也可以固定回放。
 
-Set `REPO_PATH` to the checkout, `EMBODIED_PATH="$REPO_PATH/examples/embodiment"`, and make the checked-out RLinf and runtime importable in the Isaac 5.1 Python environment. Run each owner on the same task with a fresh output directory.
+## 在 GPU 上验证 local 和 Ray adapter
+
+将 `REPO_PATH` 指向 RLinf checkout，设置 `EMBODIED_PATH="$REPO_PATH/examples/embodiment"`。在 Isaac Sim 5.1 的 Python 环境中确认可导入固定的 RLinf 和 runtime，然后提供两个新的私有输出目录。
 
 ```bash
 for owner in local ray; do
@@ -27,4 +29,21 @@ for owner in local ray; do
 done
 ```
 
-The probe sends hold actions. It sets a three-step episode limit, resets one lane, and submits a two-action chunk. It checks both sessions, both peer-reset audits, reward and done tensors, final observations, executed masks, and selective autoreset at truncation. It requires the sampled task to stay unfinished through those hold actions. The output records actual sampled layout indices and simulation seeds. This probe measures adapter behavior over a short episode. Policy success and completed PPO updates require a separate workload.
+probe 使用 hold action，适用于三步内不会自行成功的场景。它将 episode limit 设为 3，先单步执行，再手动重置 lane 0，随后提交两个 action 的 chunk。它检查真实 adapter 的 reward、termination、truncation、有效 action mask、两次 peer 审计、终止前 observation 和单 lane autoreset，并在结果中保存实际抽到的 layout index 和 simulation seed。
+
+## 实测结果
+
+2026-12-06 01:08:22 UTC+8，Baidu AIHC 的 Job `job-qyo9553lcmzm` 及其 Pod 均核验为 Succeeded。指定队列为 `aihcq-qwsdq6rjvse5`，单节点、1 张 NVIDIA RPBZZZ6、driver 580.159.04。Isaac Sim 5.1 镜像 digest 为 `sha256:16183f0d6350df2dc134b6e416094e9eee90a6f734e6b153911dc41fdd005868`。任务为 `insert_key`，ARX-X5、eval seed 0、layout RNG seed 0，数据版本 `7289160159f99f9a65d3dc56921b053e14676326`。开始前按清单验证了该任务 55 个 layout 文件。每条路径各运行一次。外层 Job 预算 3600 秒，每条路径设 1500 秒上限。
+
+| 路径 | 实际抽到的 layout index，按 lane 0 / lane 1 排列 | chunk 结束 | 自动 reset 后 action 计数 | 进程退出码 | GPU 收尾采样 |
+|---|---|---|---|---:|---:|
+| local | 51 / 24 → 25 / 24 → 25 / 6 | lane 1 在第 2 个 action 截断 | [2, 0] | 0 | 0 MiB |
+| Ray | 51 / 24 → 25 / 24 → 25 / 6 | lane 1 在第 2 个 action 截断 | [2, 0] | 0 | 0 MiB |
+
+两条路径对应的 simulation seeds 也逐项一致。两个 lane 实际完成该 chunk 的两个 action。训练端收到的 reward 均为 0，termination 均为 false，终止前 observation 的 action 计数是 [2, 3]。手动 reset lane 0 和自动 reset lane 1 时，peer 状态与 RNG 审计均通过。两份已捕获的 driver 日志中，Kit Error/Fatal 和 Python traceback 匹配行均为 0；日志包含 Warning。0 MiB 是单卡收尾采样，CPU 后代进程没有逐 PID 验证。此次 probe 未加载 policy，不能据此评估成功率或 PPO 收敛。
+
+GPU 实测使用 RLinf `80b70fba5b0782d45af1fff3a2721b0e6000b39d`。后续兼容修订 `58c9ac8a0e0916002c2e2611fba9b0eaf28f46d1` 保留原 adapter 已有的 seed manifest 语义和异常类型，并对显式清单缺少任务提供诊断。此修订仅改变显式提供清单的生产代码分支。两版在同一 probe 参数下分别用 CPU 构造真实 Hydra 配置和 adapter 的初始 reset ID，两个 split 的配置摘要逐字节一致，初始 reset ID 都为 [196044, 68239]。此次 GPU 任务未重跑修订版。CPU 测试共 36 项通过，包括模拟 native early success 的原始 / 自定义正奖励、执行 mask、termination 优先级、partial autoreset，以及真实 CPU Ray 错误传播。[GPU 实测提交](https://github.com/gpulost/RLinf/commit/80b70fba5b0782d45af1fff3a2721b0e6000b39d) · [兼容修订](https://github.com/gpulost/RLinf/commit/58c9ac8a0e0916002c2e2611fba9b0eaf28f46d1)
+
+两份私有 `result.json` 的 SHA256 分别为 local `5de8f0310e8bf73b9c19a4965b7763faf6ff444d7a7fcbcce2c9e7a8ca2931ab` 和 Ray `22bf15cda59b9d87a782eeb6775f4f3ce9814b802d7dd0699b035a5433ffcb2e`。
+
+另行复核同一 runtime 的 54 项 native 矩阵通过记录，包括 42 项 180 秒首轮通过和 12 项 900 秒补测通过。324 条双 lane step 记录含 648 条 lane 观测和 540 次实际执行的 action，54 个 episode boundary 全部为预算截断。非零奖励、自然成功、termination=true 的记录均为 0。54 个 task 在新配置下都能 compose train 和 eval，实际运行新的 RLinf GPU probe 的 task 为本页的 `insert_key`。[首轮结果](https://github.com/gpulost/dexmalharness/blob/230d89279960d5c888422ab448831f0b67ce6f7a/operations/robodojo-44d-full54-20261205/RESULTS-44D.md) · [官方输入补测](https://github.com/gpulost/dexmalharness/tree/main/operations/robodojo-official-camera900-20261205) · [条件输入补测](https://github.com/gpulost/dexmalharness/tree/main/operations/robodojo-conditional-camera900-20261205)
