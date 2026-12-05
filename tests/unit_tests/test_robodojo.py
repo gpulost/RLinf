@@ -489,7 +489,7 @@ def test_explicit_manifest_missing_task_errors_before_simulator_start(tmp_path):
     manifest = tmp_path / "seeds.json"
     manifest.write_text('{"other": {"success_seeds": [1]}}')
     cfg.seeds_path = str(manifest)
-    with pytest.raises(ValueError, match="is missing from seeds_path"):
+    with pytest.raises(KeyError, match="is missing from seeds_path"):
         RoboDojoEnv(cfg, 1, 0, 1, None)
 
 

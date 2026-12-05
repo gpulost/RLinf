@@ -454,7 +454,7 @@ class RoboDojoEnv(gym.Env):
             try:
                 task_seeds = manifest[self.task_name]
             except KeyError as exc:
-                raise ValueError(
+                raise KeyError(
                     f"Task {self.task_name!r} is missing from seeds_path={self.cfg.seeds_path!r}. "
                     "Supply a manifest for this task, or explicitly use seeds_path=null "
                     "with task_config.random=true for random layouts."
