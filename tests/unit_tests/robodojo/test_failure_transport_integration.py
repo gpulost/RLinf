@@ -10,6 +10,7 @@ cannot be hidden by an actor restart.
 import os
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -170,28 +171,78 @@ def test_real_owner_checks_managed_asset_tree_before_constructing_vector(stub_ro
             ray.shutdown()
 
 
-def test_opt_in_startup_retry_requires_capable_local_runtime(stub_root):
+def _recovery_adapter(assets, worker_info):
     from omegaconf import OmegaConf
 
     env = RoboDojoEnv.__new__(RoboDojoEnv)
-    env.cfg = OmegaConf.create({"task_config": {"shared_world_startup_retry": True}})
+    env.cfg = OmegaConf.create({
+        "assets_path": str(assets) if assets is not None else None,
+        "task_config": {"shared_world_startup_retry": True, "counter": "unused", "kind": "timeout"},
+    })
     env.seed_offset = 0
     env.num_envs = 2
     env.reset_state_ids = torch.tensor([0, 1])
-    env.worker_info = None
+    env.worker_info = worker_info
+    return env
+
+
+@pytest.fixture
+def recovery_assets(tmp_path, monkeypatch):
+    requested = tmp_path / "requested"
+    robot = requested / "Assets" / "Robots" / "fixture"
+    robot.mkdir(parents=True)
+    (robot / "curobo_tmp.yml").write_text("asset_root: ${ASSETS_PATH}")
+    monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", str(tmp_path / "prior"))
+    monkeypatch.delenv("OMNI_KIT_ACCEPT_EULA", raising=False)
+    return requested, robot / "curobo.yml", str(tmp_path / "prior")
+
+
+def test_opt_in_startup_retry_requires_capable_local_runtime(stub_root, recovery_assets):
+    requested, generated, original_root = recovery_assets
     with pytest.raises(RuntimeError, match="does not support shared_world_startup_retry"):
-        env._init_env()
+        _recovery_adapter(requested, None)._init_env()
+    assert not generated.exists()
+    assert os.environ["ROBODOJO_ASSETS_ROOT"] == original_root
+    assert "OMNI_KIT_ACCEPT_EULA" not in os.environ
 
 
-def test_opt_in_startup_retry_requires_capable_actor_runtime(stub_root):
+@pytest.mark.parametrize(("capable", "inherited"), [(False, False), (False, True), (True, True)])
+def test_ray_owner_checks_recovery_before_preparing_assets(stub_root, recovery_assets, monkeypatch, capable, inherited):
+    requested, generated, original_root = recovery_assets
+    if inherited:
+        original_root = str(requested)
+        monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", original_root)
+    if capable:
+        bridge = stub_root / "robodojo_runtime" / "bridge.py"
+        bridge.write_text(bridge.read_text().replace("class VectorEnv:", "class VectorEnv:\n    supports_shared_world_startup_retry = True"))
+
+    def with_stub(config, n_envs, seeds, env_vars):
+        return _RemoteVectorEnv(config, n_envs, seeds, {
+            **env_vars, "PYTHONPATH": os.pathsep.join([str(stub_root), os.getcwd()]), "CUDA_VISIBLE_DEVICES": "",
+        })
+
+    monkeypatch.setattr(_adapter_module, "_RemoteVectorEnv", with_stub)
     assert not ray.is_initialized()
     with tempfile.TemporaryDirectory(prefix="rd-startup-check-", dir="/tmp") as ray_temp:
         try:
             ray.init(address="local", num_cpus=2, num_gpus=0, include_dashboard=False,
                      _temp_dir=ray_temp, logging_level="ERROR")
-            with pytest.raises(ray.exceptions.RayActorError, match="does not support shared_world_startup_retry"):
-                _RemoteVectorEnv({"shared_world_startup_retry": True}, 2, [0, 1], {
-                    "PYTHONPATH": os.pathsep.join([str(stub_root), os.getcwd()]), "CUDA_VISIBLE_DEVICES": "",
-                })
+            env = _recovery_adapter(None if inherited else requested, object())
+            if capable:
+                peer = _recovery_adapter(None if inherited else requested, object())
+                with ThreadPoolExecutor(2) as pool:
+                    futures = [pool.submit(owner._init_env) for owner in (env, peer)]
+                    for future in futures:
+                        future.result()
+                env.venv.close(False)
+                peer.venv.close(False)
+                assert generated.read_text() == f"asset_root: {requested}"
+                assert not tuple(generated.parent.glob(".*.tmp"))
+            else:
+                with pytest.raises(ray.exceptions.RayActorError, match="does not support shared_world_startup_retry"):
+                    env._init_env()
+                assert not generated.exists()
+            assert os.environ["ROBODOJO_ASSETS_ROOT"] == original_root
+            assert "OMNI_KIT_ACCEPT_EULA" not in os.environ
         finally:
             ray.shutdown()

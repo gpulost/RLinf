@@ -187,17 +187,21 @@ def _create_curobo_configs(assets_path: str) -> None:
                 "template; the RoboDojo runtime cannot build its motion planner."
             )
         content = template.read_text().replace("${ASSETS_PATH}", assets_path)
-        temporary = config.with_name(f".{config.name}.{os.getpid()}.tmp")
-        temporary.write_text(content)
-        if config.exists():
-            os.replace(temporary, config)
-        else:
-            try:
-                os.link(temporary, config)
-            except FileExistsError:
-                pass
-            finally:
-                temporary.unlink()
+        # Distinct actor containers on a shared asset tree may reuse a PID.
+        temporary = config.with_name(f".{config.name}.{uuid4().hex}.tmp")
+        stream = temporary.open("x")
+        try:
+            with stream:
+                stream.write(content)
+            if config.exists():
+                os.replace(temporary, config)
+            else:
+                try:
+                    os.link(temporary, config)
+                except FileExistsError:
+                    pass
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def _check_startup_retry_support(vector_type, config):
@@ -218,7 +222,10 @@ class RoboDojoProcess:
     thread. Each stage has its own actor because EnvWorker is async.
     """
 
-    def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
+    def __init__(
+        self, task_config: dict, n_envs: int, env_seeds: list[int],
+        prepare_assets_root: str | None = None,
+    ):
         from robodojo_runtime.bridge import VectorEnv
 
         _check_startup_retry_support(VectorEnv, task_config)
@@ -240,6 +247,8 @@ class RoboDojoProcess:
                 "shared_world_lanes_per_world requires a RoboDojo runtime "
                 "with VectorEnv.supports_shared_world_groups=True"
             )
+        if prepare_assets_root is not None:
+            _create_curobo_configs(prepare_assets_root)
         self.venv = VectorEnv(
             task_config=task_config, n_envs=n_envs, env_seeds=env_seeds
         )
@@ -281,13 +290,16 @@ class _RemoteVectorEnv:
         env_seeds: list[int],
         env_vars: dict[str, str],
     ) -> None:
+        owner_options = {}
+        if task_config.get("shared_world_startup_retry") is True and "ROBODOJO_ASSETS_ROOT" in env_vars:
+            owner_options["prepare_assets_root"] = env_vars["ROBODOJO_ASSETS_ROOT"]
         process = RoboDojoProcess.options(
             name=f"RoboDojoProcess-{uuid4().hex}",
             scheduling_strategy=NodeAffinitySchedulingStrategy(
                 node_id=ray.get_runtime_context().get_node_id(), soft=False
             ),
             runtime_env={"env_vars": env_vars},
-        ).remote(task_config, n_envs, env_seeds)
+        ).remote(task_config, n_envs, env_seeds, **owner_options)
         try:
             ray.get(process.ready.remote())
         except BaseException:
@@ -548,7 +560,14 @@ class RoboDojoEnv(gym.Env):
         task_config = task_config_for_instance(
             self.cfg.task_config, self.seed_offset, self.num_envs
         )
-        if resolved_assets is not None:
+        check_recovery = task_config.get("shared_world_startup_retry", False) is not False
+        if check_recovery and self.worker_info is None:
+            from robodojo_runtime.bridge import VectorEnv
+
+            _check_startup_retry_support(VectorEnv, task_config)
+        # A Ray owner may have a different runtime installation. With recovery
+        # requested, let that owner prepare the assets after its capability check.
+        if resolved_assets is not None and (self.worker_info is None or not check_recovery):
             _validate_managed_asset_profiles(resolved_assets, task_config)
             _create_curobo_configs(resolved_assets)
         env_seeds = self.reset_state_ids.tolist()
@@ -558,7 +577,6 @@ class RoboDojoEnv(gym.Env):
                 os.environ["ROBODOJO_ASSETS_ROOT"] = resolved_assets
             from robodojo_runtime.bridge import VectorEnv
 
-            _check_startup_retry_support(VectorEnv, task_config)
             if resolved_assets is None:
                 _validate_managed_asset_profiles(_runtime_asset_root(task_config), task_config)
             self.venv = VectorEnv(

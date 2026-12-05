@@ -43,7 +43,7 @@ bash examples/embodiment/run_embodiment.sh \
 
 需要恢复启动故障时，使用上面的 rolling 配置，为 train 和 eval 分别追加 `env.train.task_config.shared_world_startup_retry=true` 和 `env.eval.task_config.shared_world_startup_retry=true`。默认关闭。将 `runner.logger.log_path` 和 `ROBODOJO_WORLD_LOG_ROOT` 指向实际 worker 可写的私有持久化目录，前者路径不含空格。每次尝试的每个 World 都获得独立原生 Kit 文件及 rolling 日志目录。
 
-runtime 最多重建一次整个向量。触发条件包括特定启动、首次全量 reset 或首帧 timeout，以及符合完整监控证据的单条 Kit Error。原进程及其子进程须全部回收，每个 World 的 stdout、stderr 和原生 Kit 文件须通过核验。random 模式要求给定 `layout_rng_seed`，重放使用原始 lane 顺序和 seed。部分 reset、第二次 reset、topology/seed 查询、首次 observation 交付以及开始执行 action 都会关闭恢复窗口。训练期间异常仍通过原调用返回。成功 rollout 的原生文件需要在退出后单独审核。[配对 runtime 的完整恢复条件](https://github.com/gpulost/RoboDojo/blob/97dea9b/docs/shared-world-initialization-budget.md#replacing-an-initial-world)
+runtime 最多重建一次整个向量。触发条件包括特定启动、首次全量 reset 或首帧 timeout，以及符合完整监控证据的单条 Kit Error。原进程及其子进程须全部回收，每个 World 的 stdout、stderr 和原生 Kit 文件须通过核验。random 模式要求给定 `layout_rng_seed`，重放使用原始 lane 顺序和 seed。部分 reset、第二次 reset、topology/seed 查询、首次 observation 交付以及开始执行 action 都会关闭恢复窗口。训练期间异常仍通过原调用返回。成功 rollout 的原生文件需要在退出后单独审核。[配对 runtime 的完整恢复条件](https://github.com/gpulost/RoboDojo/blob/acc982defa4a02fcf522cf9eb289805d793cd4a2/docs/shared-world-initialization-budget.md#replacing-an-initial-world)
 
 ### 标准 PPO 入口的显式材质和质量配置
 
