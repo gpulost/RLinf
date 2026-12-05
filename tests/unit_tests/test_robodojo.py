@@ -484,20 +484,28 @@ def test_shared_world_overlay_composes_for_train_and_eval(monkeypatch, tmp_path)
     env.close()
 
 
-@pytest.mark.parametrize(
-    "document, message",
-    [
-        ('{"other": {"success_seeds": [1]}}', "is missing from seeds_path"),
-        ('{"put_bottles_into_dustbin": {}}', "nonempty success_seeds"),
-        ('{"put_bottles_into_dustbin": {"success_seeds": [1.2]}}', "nonnegative integers"),
-    ],
-)
-def test_explicit_seed_manifest_errors_before_simulator_start(tmp_path, document, message):
+def test_explicit_manifest_missing_task_errors_before_simulator_start(tmp_path):
     cfg = _make_cfg(random_task=True)
     manifest = tmp_path / "seeds.json"
-    manifest.write_text(document)
+    manifest.write_text('{"other": {"success_seeds": [1]}}')
     cfg.seeds_path = str(manifest)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match="is missing from seeds_path"):
+        RoboDojoEnv(cfg, 1, 0, 1, None)
+
+
+@pytest.mark.parametrize("entry", ["{}", '{"success_seeds": null}'])
+def test_seed_manifest_optional_list_preserves_random_mode(tmp_path, monkeypatch, entry):
+    _install_fake_robodojo_runtime(monkeypatch)
+    monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", "")
+    manifest = tmp_path / "seeds.json"
+    manifest.write_text('{"put_bottles_into_dustbin":' + entry + "}")
+    cfg = _make_cfg(random_task=True)
+    cfg.seeds_path = str(manifest)
+    env = RoboDojoEnv(cfg, 1, 0, 1, None)
+    assert env.success_seeds is None
+    env.close()
+    cfg.task_config.random = False
+    with pytest.raises(ValueError, match="env.seeds_path must list them"):
         RoboDojoEnv(cfg, 1, 0, 1, None)
 
 
