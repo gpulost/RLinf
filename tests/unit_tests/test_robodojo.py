@@ -411,3 +411,30 @@ def test_robodojo_in_process_reset_retries_unstable_scene(monkeypatch):
     assert env.venv.attempts == 2
     assert obs["main_images"].shape == (1, 4, 4, 3)
     env.close(clear_cache=False)
+
+
+def test_robodojo_in_process_never_retries_invalid_vector(monkeypatch):
+    class UnStableError(RuntimeError):
+        pass
+
+    class _InvalidVectorEnv(_FakeVectorEnv):
+        def reset(self, env_idx=None, env_seeds=None):
+            super().reset(env_idx=env_idx, env_seeds=env_seeds)
+            error = UnStableError("layout drifted")
+            error.robodojo_failure = {"state_invalid": True}
+            raise error
+
+    bridge_mod = types.ModuleType("robodojo_runtime.bridge")
+    bridge_mod.VectorEnv = _InvalidVectorEnv
+    pkg_mod = types.ModuleType("robodojo_runtime")
+    pkg_mod.bridge = bridge_mod
+    monkeypatch.setitem(sys.modules, "robodojo_runtime", pkg_mod)
+    monkeypatch.setitem(sys.modules, "robodojo_runtime.bridge", bridge_mod)
+    monkeypatch.setattr(mod, "_create_curobo_configs", lambda _root: None)
+    env = RoboDojoEnv(_make_cfg(), num_envs=1, seed_offset=0,
+                      total_num_processes=1, worker_info=None, record_metrics=False)
+    with pytest.raises(UnStableError, match="layout drifted") as caught:
+        env.reset()
+    assert caught.value.robodojo_failure["state_invalid"] is True
+    assert len(env.venv.reset_calls) == 1
+    env.close(clear_cache=False)

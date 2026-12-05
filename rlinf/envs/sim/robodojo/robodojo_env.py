@@ -95,6 +95,18 @@ _EXCEPTION_LINE = re.compile(r"^(?:[\w]+\.)*(?P<name>[A-Za-z_]\w*)(?::(?: .*)?)?
 
 def _is_unstable_scene(exc: BaseException) -> bool:
     """Accept only a typed settle failure or its serialized Ray traceback."""
+    # A grouped World may report a candidate instability after another World
+    # has committed its reset. Never retry a vector whose owner reports it is
+    # invalid. Older runtimes without metadata retain their existing behavior.
+    candidates = [exc]
+    if isinstance(exc, ray.exceptions.RayTaskError):
+        candidates.append(exc.cause)
+    for candidate in candidates:
+        metadata = getattr(candidate, "robodojo_failure", None)
+        if metadata is not None and (
+            not isinstance(metadata, dict) or metadata.get("state_invalid") is not False
+        ):
+            return False
     if not isinstance(exc, ray.exceptions.RayTaskError):
         return type(exc).__name__ == "UnStableError" and not (
             exc.__cause__ or exc.__context__
