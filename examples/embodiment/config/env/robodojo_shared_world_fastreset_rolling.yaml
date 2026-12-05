@@ -1,0 +1,9 @@
+defaults:
+  - robodojo_shared_world_fastreset
+  - _self_
+
+task_config:
+  shared_world_log_monitor:
+    directory: ${oc.env:ROBODOJO_WORLD_LOG_ROOT}
+    retention: rolling
+    max_bytes: 67108864  # Combined raw stdout/stderr tail budget per World (64 MiB).

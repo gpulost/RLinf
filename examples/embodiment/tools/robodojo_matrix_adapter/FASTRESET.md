@@ -20,6 +20,25 @@ bash examples/embodiment/run_embodiment.sh robodojo_put_bottles_into_dustbin_ppo
 
 fast reset 在 `random=true` 时会从完整 layout 池中抽样。若此时为当前任务提供非空 `success_seeds`，adapter 会在创建 simulator 前报错并给出两种可用配置。回放模式接受非负整数索引。旧版转换会把 JSON 的 `0.9` 读为索引 0，把 `true` 读为索引 1。迁移这类清单时请按已安装的 layout 核对实际意图并填写相应整数。RLinf 先按环境的 base seed 打乱清单，再按 worker 和 group 分配。每个 worker 都需要有足够索引组成一批完整的 group。
 
+### 标准 PPO 的有界 World 日志监控
+
+在需要以 Kit Error/Fatal 中止 World 的 PPO 运行中，可为 train 和 eval 选择 `robodojo_shared_world_fastreset_rolling`。此配置继承上面的 fast reset 参数，仅增加日志监控。配对测试的 RoboDojo runtime 为 `0ee1675e64e97452314b9bf6a98bba93fe95dbc7`。每个运行节点须能访问调用者指定的私有绝对目录；请事先创建该目录并限制访问权限。[Runtime 配置及故障语义](https://github.com/gpulost/RoboDojo/blob/0ee1675e64e97452314b9bf6a98bba93fe95dbc7/docs/world-log-gate.md)
+
+```bash
+export ROBODOJO_WORLD_LOG_ROOT=/absolute/private/path/for-this-run
+bash examples/embodiment/run_embodiment.sh \
+  robodojo_put_bottles_into_dustbin_ppo_openpi_pi05 ALOHA \
+  +env@env.train=robodojo_shared_world_fastreset_rolling \
+  +env@env.eval=robodojo_shared_world_fastreset_rolling \
+  +robodojo_task=insert_key actor.model.model_path="$POLICY_CHECKPOINT"
+```
+
+缺少 `ROBODOJO_WORLD_LOG_ROOT` 时 Hydra 配置解析报错。相对路径、缺失或不可写的目录会在创建 World 时失败。train、eval 和同一 split 下的多个 World 可共用这个根目录，各 supervisor 原子创建自己的私有 `world-*` 子目录。每个 World 的 stdout/stderr 原始片段合计最多 64 MiB，另有监控元数据。旧段会被轮转淘汰，World 关闭后保留的目录需按训练作业的日志保留策略管理。普通 `robodojo_shared_world_fastreset` 继续使用 runtime 默认行为。
+
+监控从进程启动时接管继承的 stdout/stderr，并在每次 RPC 回复前检查两个流的 fence。已识别且在 fence 之前到达的 Kit Error/Fatal 会令该 World 失效。真实 supervisor 的 CPU 测试重放了 `messageBus` 队列创建 Error 和缺少 `AssetId` 的 Error，两者均在启动阶段被拒绝。单独写入 Kit 文件的同类消息不经过这两个流，CPU 对照中可以继续返回 step。需要完整 Kit 审核时，还需验证独立原始文件。[故障与文件边界测试](../../../../tests/unit_tests/robodojo/test_fastreset_rolling_preset.py)
+
+历史单卡 GPU 小样本固定在 runtime `cde3197`，1 World × 1 lane，每次 2-action chunk，预热 3 次后各测 10 次。Ray adapter step（含 observation）平均耗时为关闭 gate 201.30 ms、开启 210.26 ms，增加约 4.45%。这组数据来自较早的完整日志模式；当前 rolling 配置的 PPO 吞吐尚无实测。另有真实 Isaac Sim 5.1 GPU 测试在 `3cc4f92` 验证了滚动日志和故障传播。[固定 GPU 实验记录](https://github.com/gpulost/dexmalharness/blob/be799d7b5ee87b364d901f276937ea533d453e22/operations/robodojo-kit-stream-diagnostic-20261205/README.md)
+
 ### 标准 PPO 入口的显式材质和质量配置
 
 可以把私有选项放在 Hydra 配置目录的 `assets/approved.yaml`，通过标准 launcher 传给 train 和 eval。下方给出两个映射的格式。替换示例逻辑路径，仅保留本次任务授权的字段。材质名称取自已经验证并选定的 export，质量配置中的每个逻辑路径及其 source、receipt 必须和该树的 staging 记录一致。
