@@ -1,15 +1,14 @@
 """Exercise the real adapter methods without importing Ray, Torch or Isaac."""
 import ast
 import os
-from pathlib import Path
 import tempfile
-from types import SimpleNamespace
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
-
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "rlinf/envs/sim/robodojo/robodojo_env.py"
@@ -26,7 +25,8 @@ def adapter_methods(captured):
         captured.update(config=config, n_envs=n_envs, seeds=seeds, env=env)
         return object()
     namespace = {"os": os, "Path": Path, "OmegaConf": OmegaConf,
-                 "_RemoteVectorEnv": remote, "_create_curobo_configs": lambda _: None}
+                 "_RemoteVectorEnv": remote, "_create_curobo_configs": lambda _: None,
+                 "_validate_managed_asset_profiles": lambda *_: None}
     exec(compile(module, str(SOURCE), "exec"), namespace)
     return namespace["_init_env"]
 

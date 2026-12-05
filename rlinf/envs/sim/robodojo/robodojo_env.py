@@ -50,6 +50,7 @@ through truncations. RLinf also enforces cfg.max_episode_steps.
 Keep enable_offload false: this adapter exposes terminal offload, not suspend/resume.
 """
 
+import hashlib
 import json
 import math
 import os
@@ -130,6 +131,90 @@ def _is_unstable_scene(exc: BaseException) -> bool:
     return bool(last and last.group("name") in _RETRYABLE_RESET_ERRORS)
 
 
+def _runtime_asset_root():
+    """Use the installed runtime's fallback when no asset path was configured."""
+    import robodojo_runtime
+
+    root = os.environ.get("ROBODOJO_ASSETS_ROOT")
+    if root:
+        return root
+    resolve = getattr(robodojo_runtime, "assets_root", None)
+    return resolve() if resolve is not None else os.environ.get("ROBODOJO_SOURCE_ROOT")
+
+
+def _read_asset_manifest(path: Path) -> dict | None:
+    def unique_items(items):
+        result = {}
+        for key, value in items:
+            if key in result:
+                raise ValueError(f"Duplicate key {key!r} in {path}")
+            result[key] = value
+        return result
+
+    try:
+        with path.open() as stream:
+            value = json.load(stream, object_pairs_hook=unique_items)
+    except FileNotFoundError:
+        if path.is_symlink():
+            raise ValueError(f"Broken managed asset manifest link: {path}") from None
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"Expected an object in managed asset manifest {path}")
+    return value
+
+
+def _validate_managed_asset_profiles(assets_root, task_config):
+    """Require explicit mass profiles for both formats of staged collider trees."""
+    if not assets_root:
+        return
+    root = Path(assets_root)
+    provenance = _read_asset_manifest(root / "derived-provenance.json")
+    config = _read_asset_manifest(root / "asset-config.json")
+    if provenance is None:
+        # Some official roots also carry standalone material options.
+        has_profiles = config and (
+            str(config.get("schema", "")).startswith("robodojo.asset-profiles.")
+            or any(isinstance(row, dict) and row.get("rigid_mass_profiles") for row in config.values())
+        )
+        if not has_profiles:
+            return
+    if not provenance or not config:
+        raise ValueError(f"Incomplete managed asset tree at {root}: expected provenance and asset config")
+    if "schema" in config:
+        if config["schema"] != "robodojo.asset-profiles.v1" or set(config) != {"schema", "rigid_mass_profiles"}:
+            raise ValueError(f"Unknown managed asset schema in {root}")
+        expected = config.get("rigid_mass_profiles")
+        if any(
+            not isinstance(row, dict) or not isinstance(row.get("authorization"), dict)
+            or row["authorization"].get("mass_receipt_sha256") != row.get("mass_receipt_sha256")
+            for row in provenance.values()
+        ):
+            raise ValueError(f"Missing asset authorization in {root}/derived-provenance.json")
+    else:
+        task = task_config.get("task_name")
+        entry = config.get(task)
+        if not isinstance(entry, dict):
+            raise ValueError(f"Managed asset tree {root} has no configuration for task {task!r}")
+        if any(not isinstance(row, dict) or "authorization" in row for row in provenance.values()):
+            raise ValueError(f"Managed asset provenance and legacy config disagree in {root}")
+        expected = entry.get("rigid_mass_profiles")
+    if not isinstance(expected, dict) or expected.keys() != provenance.keys():
+        raise ValueError(f"Managed asset profiles disagree with provenance in {root}")
+    if task_config.get("rigid_mass_profiles") != expected:
+        raise ValueError(
+            f"Managed asset tree {root} requires task_config.rigid_mass_profiles "
+            "to match asset-config.json. Supply its explicit source and receipt paths."
+        )
+    for logical, pair in expected.items():
+        if (not isinstance(pair, dict) or set(pair) != {"receipt", "source"}
+                or any(not isinstance(path, str) or not Path(path).is_absolute() for path in pair.values())):
+            raise ValueError(f"Invalid managed asset profile for {logical} in {root}")
+        receipt = Path(pair["receipt"])
+        actual = hashlib.sha256(receipt.read_bytes()).hexdigest()
+        if actual != provenance[logical].get("mass_receipt_sha256"):
+            raise ValueError(f"Managed mass receipt differs from provenance for {logical} in {root}")
+
+
 def _curobo_config_resolves(config: Path) -> bool:
     """Whether a curobo config's asset root and URDF exist on this machine."""
     try:
@@ -189,6 +274,7 @@ class RoboDojoProcess:
     def __init__(self, task_config: dict, n_envs: int, env_seeds: list[int]):
         from robodojo_runtime.bridge import VectorEnv
 
+        _validate_managed_asset_profiles(_runtime_asset_root(), task_config)
         if (
             task_config.get("shared_world", False)
             and getattr(VectorEnv, "supports_shared_world", False) is not True
@@ -486,11 +572,12 @@ class RoboDojoEnv(gym.Env):
         resolved_assets = (
             str(Path(assets_root).expanduser().resolve()) if assets_root else None
         )
-        if resolved_assets is not None:
-            _create_curobo_configs(resolved_assets)
         task_config = task_config_for_instance(
             self.cfg.task_config, self.seed_offset, self.num_envs
         )
+        if resolved_assets is not None:
+            _validate_managed_asset_profiles(resolved_assets, task_config)
+            _create_curobo_configs(resolved_assets)
         env_seeds = self.reset_state_ids.tolist()
         if self.worker_info is None:
             os.environ.setdefault("OMNI_KIT_ACCEPT_EULA", "YES")
@@ -498,6 +585,8 @@ class RoboDojoEnv(gym.Env):
                 os.environ["ROBODOJO_ASSETS_ROOT"] = resolved_assets
             from robodojo_runtime.bridge import VectorEnv
 
+            if resolved_assets is None:
+                _validate_managed_asset_profiles(_runtime_asset_root(), task_config)
             self.venv = VectorEnv(
                 task_config=task_config,
                 n_envs=self.num_envs,

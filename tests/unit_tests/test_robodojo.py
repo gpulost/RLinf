@@ -554,3 +554,72 @@ def test_success_within_chunk_resets_one_lane_and_preserves_reward(
         assert observations[0]["current_action_steps"].tolist() == [0, 2]
     finally:
         env.close()
+
+
+@pytest.mark.parametrize("schema", ["legacy", "v1"])
+@pytest.mark.parametrize("owner", ["local", "ray"])
+def test_managed_asset_tree_requires_explicit_profiles(tmp_path, monkeypatch, schema, owner):
+    import hashlib
+    import json
+
+    _install_fake_robodojo_runtime(monkeypatch)
+    monkeypatch.setenv("ROBODOJO_ASSETS_ROOT", "")
+    cfg = _make_cfg(assets_path=str(tmp_path))
+    task = cfg.task_config.task_name
+    planner_calls = []
+    monkeypatch.setattr(mod, "_create_curobo_configs", planner_calls.append)
+    spawned, _, _ = _patch_ray_actor(monkeypatch, _FakeActorHandle())
+    worker = None if owner == "local" else object()
+    key = "Assets/Object/body/object.usdz"
+    receipt = tmp_path / "mass.json"
+    receipt.write_bytes(b"verified receipt")
+    profiles = {key: {"source": str(tmp_path / "official.usdz"), "receipt": str(receipt)}}
+    source_hash = hashlib.sha256(receipt.read_bytes()).hexdigest()
+    record = {"mass_receipt_sha256": source_hash}
+    if schema == "v1":
+        record["authorization"] = {"mass_receipt_sha256": source_hash}
+        settings = {"schema": "robodojo.asset-profiles.v1", "rigid_mass_profiles": profiles}
+    else:
+        settings = {task: {"rigid_mass_profiles": profiles}}
+    (tmp_path / "asset-config.json").write_text(json.dumps(settings))
+    (tmp_path / "derived-provenance.json").write_text(json.dumps({key: record}))
+
+    for supplied in (None, {}, {key: {**profiles[key], "receipt": "/wrong"}}, {**profiles, "extra": profiles[key]}):
+        if supplied is not None:
+            cfg.task_config.rigid_mass_profiles = supplied
+        with pytest.raises(ValueError, match="requires task_config.rigid_mass_profiles"):
+            RoboDojoEnv(cfg, 1, 0, 1, worker)
+    assert not planner_calls and not spawned
+
+    cfg.task_config.rigid_mass_profiles = profiles
+    env = RoboDojoEnv(cfg, 1, 0, 1, worker)
+    actual = spawned[0]["task_config"] if worker else env.venv.task_config
+    assert actual["rigid_mass_profiles"] == profiles
+    env.close()
+    receipt.write_bytes(b"another calibration")
+    with pytest.raises(ValueError, match="mass receipt differs"):
+        RoboDojoEnv(cfg, 1, 0, 1, worker)
+    if schema == "legacy":
+        cfg.task_config.task_name = "another_task"
+        with pytest.raises(ValueError, match="no configuration for task"):
+            RoboDojoEnv(cfg, 1, 0, 1, worker)
+
+
+def test_managed_asset_markers_fail_closed_and_official_material_config_is_allowed(tmp_path):
+    import json
+
+    task = {"task_name": "one"}
+    mod._validate_managed_asset_profiles(tmp_path, task)
+    cfg = tmp_path / "asset-config.json"
+    cfg.write_text(json.dumps({"one": {"mdl_export_overrides": {"a": "b"}}}))
+    mod._validate_managed_asset_profiles(tmp_path, task)
+    cfg.write_text('{"schema":"robodojo.asset-profiles.v1","rigid_mass_profiles":{}}')
+    with pytest.raises(ValueError, match="Incomplete managed asset tree"):
+        mod._validate_managed_asset_profiles(tmp_path, task)
+    cfg.unlink()
+    (tmp_path / "derived-provenance.json").write_text('{"one": {}}')
+    with pytest.raises(ValueError, match="Incomplete managed asset tree"):
+        mod._validate_managed_asset_profiles(tmp_path, task)
+    cfg.write_text('{"one": {}, "one": {}}')
+    with pytest.raises(ValueError, match="Duplicate key"):
+        mod._validate_managed_asset_profiles(tmp_path, task)

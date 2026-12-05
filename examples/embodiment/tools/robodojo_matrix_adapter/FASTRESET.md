@@ -18,6 +18,12 @@ bash examples/embodiment/run_embodiment.sh robodojo_put_bottles_into_dustbin_ppo
 
 固定 eval 回放需另外传入 `env.eval.task_config.random=false` 和 `env.eval.seeds_path=/absolute/path/to/seeds.json`。例如，`{"insert_key":{"success_seeds":[0,1]}}` 选择该任务在所选 `eval_seed` 下按文件数字后缀排序后的第 0、1 项。请按实际安装的 layout 池核对索引。原 bottles benchmark 的内置清单只列出 `put_bottles_into_dustbin`。名字带 `_random` 的 task 也可以固定回放。
 
+## 条件资产树的质量配置
+
+使用已派生 collider 的资产树时，请在对应 train 或 eval 的 `task_config.rigid_mass_profiles` 中明确填写完整映射。v1 树使用树内 `asset-config.json` 的顶层 `rigid_mass_profiles`；legacy 树使用当前任务名下的同名字段。如果同一树用于 train 和 eval，两个 split 均要配置。每个逻辑资产都需要该树登记的绝对 `source` 和 `receipt` 路径。这些路径须在执行 staging 和使用该树的 worker 挂载命名空间中一致。
+
+标准 adapter 在创建 World 前核对显式映射、登记的资产集合和质量回执 SHA256。Ray owner 会在自身进程中复核。缺少、错配或额外的 profile、缺失的配对清单、旧树没有授权当前任务、或质量回执内容改变均会中止启动。可信的 staging 记录和正确的数据挂载是前提，构建或移动私有树时应保留它的 `derived-provenance.json` 和 `asset-config.json`。若两份标记都已丢失，无法通过目录自动识别派生资产，需要从已验证的输入重新 staging。没有这些标记的标准官方资产树可直接使用；单独的材质选项文件也可以继续使用。
+
 ## 在 GPU 上验证 local 和 Ray adapter
 
 将 `REPO_PATH` 指向 RLinf checkout，设置 `EMBODIED_PATH="$REPO_PATH/examples/embodiment"`。在 Isaac Sim 5.1 的 Python 环境中确认可导入固定的 RLinf 和 runtime，然后提供两个新的私有输出目录。

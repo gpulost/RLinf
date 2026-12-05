@@ -16,9 +16,8 @@ import pytest
 import ray
 import torch
 
-from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv, _RemoteVectorEnv
 import rlinf.envs.sim.robodojo.robodojo_env as _adapter_module
-
+from rlinf.envs.sim.robodojo.robodojo_env import RoboDojoEnv, _RemoteVectorEnv
 
 _STUB = '''\
 from pathlib import Path
@@ -30,6 +29,8 @@ class VectorEnv:
     def __init__(self, task_config, n_envs, env_seeds):
         self.path = Path(task_config["counter"])
         self.kind = task_config["kind"]
+        if task_config.get("constructed"):
+            Path(task_config["constructed"]).touch()
 
     def reset(self, env_idx=None, env_seeds=None):
         with self.path.open("a") as out:
@@ -115,3 +116,42 @@ def test_real_ray_actor_invalid_reset_is_propagated_once(stub_root, tmp_path, mo
                     vector.close(False)
             finally:
                 ray.shutdown()
+
+
+def test_real_owner_checks_managed_asset_tree_before_constructing_vector(stub_root, tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    assert not ray.is_initialized()
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    asset_root = tmp_path / "managed"
+    asset_root.mkdir()
+    receipt = asset_root / "mass.json"
+    receipt.write_text("verified")
+    key = "Assets/Object/example/object.usdz"
+    profiles = {key: {"receipt": str(receipt), "source": str(tmp_path / "source.usdz")}}
+    sha = hashlib.sha256(receipt.read_bytes()).hexdigest()
+    (asset_root / "derived-provenance.json").write_text(
+        json.dumps({key: {"authorization": {"mass_receipt_sha256": sha}, "mass_receipt_sha256": sha}})
+    )
+    (asset_root / "asset-config.json").write_text(
+        json.dumps({"schema": "robodojo.asset-profiles.v1", "rigid_mass_profiles": profiles})
+    )
+    marker = tmp_path / "constructed"
+    cfg = {"counter": str(tmp_path / "counter"), "constructed": str(marker), "kind": "timeout"}
+    owner_env = {"PYTHONPATH": os.pathsep.join([str(stub_root), os.getcwd()]),
+                 "CUDA_VISIBLE_DEVICES": "", "ROBODOJO_ASSETS_ROOT": str(asset_root)}
+    with tempfile.TemporaryDirectory(prefix="rd-managed-ray-", dir="/tmp") as ray_temp:
+        vector = None
+        try:
+            ray.init(address="local", num_cpus=2, num_gpus=0, include_dashboard=False,
+                     _temp_dir=ray_temp, logging_level="ERROR")
+            with pytest.raises(ray.exceptions.RayActorError, match="requires task_config.rigid_mass_profiles"):
+                _RemoteVectorEnv(cfg, 1, [0], owner_env)
+            assert not marker.exists()
+            vector = _RemoteVectorEnv({**cfg, "rigid_mass_profiles": profiles}, 1, [0], owner_env)
+            assert marker.exists()
+        finally:
+            if vector is not None:
+                vector.close(False)
+            ray.shutdown()
