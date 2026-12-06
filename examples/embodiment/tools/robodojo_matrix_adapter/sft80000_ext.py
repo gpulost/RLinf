@@ -3,6 +3,7 @@
 The policy wrapper and model source remain external: this adapter never owns or
 publishes model weights, private model code, or rollout observations.
 """
+from contextlib import contextmanager
 import hashlib
 import importlib.util
 import json
@@ -47,9 +48,27 @@ def _source():
     return root
 
 
+@contextmanager
+def _policy_autocast_cache(enabled):
+    """Set the caller thread's cache policy without entering a new AMP scope."""
+    previous = torch.is_autocast_cache_enabled()
+    if enabled is None:
+        yield previous
+        return
+    torch.set_autocast_cache_enabled(enabled)
+    try:
+        yield torch.is_autocast_cache_enabled()
+    finally:
+        torch.set_autocast_cache_enabled(previous)
+
+
 def build_policy(cfg, torch_dtype=None):
     """Register the model already resident in the original inference wrapper."""
     del torch_dtype
+    cache_setting = os.environ.get("SFT80000_AUTOCAST_CACHE")
+    if cache_setting not in (None, "0", "1"):
+        raise ValueError("SFT80000_AUTOCAST_CACHE must be unset, 0 or 1")
+    cache_enabled = None if cache_setting is None else cache_setting == "1"
     root = _source()
     wrapper = Path(os.environ["SFT80000_WRAPPER"]).resolve(strict=True)
     digest = hashlib.sha256(wrapper.read_bytes()).hexdigest()
@@ -95,7 +114,7 @@ def build_policy(cfg, torch_dtype=None):
             super().__init__()
             self.model = model
             self.policy = policy
-            self.model_metadata = metadata
+            self.model_metadata = {**metadata, "autocast_cache_override": cache_enabled}
 
         def predict_action_batch(self, env_obs, **kwargs):
             del kwargs
@@ -105,6 +124,7 @@ def build_policy(cfg, torch_dtype=None):
             from PIL import Image
             images, states, instructions = inputs
             results = []
+            cache_by_microbatch = []
             for first in range(0, len(states), batch_size):
                 requests = []
                 for i in range(first, min(first + batch_size, len(states))):
@@ -115,7 +135,9 @@ def build_policy(cfg, torch_dtype=None):
                     ))
                 # No explicit initial_noise: the model samples independent standard
                 # Gaussian noise per lane, as in the original serial inference.
-                batch = predict_batch(self.policy.engine, requests)
+                with _policy_autocast_cache(cache_enabled) as active_cache:
+                    cache_by_microbatch.append(active_cache)
+                    batch = predict_batch(self.policy.engine, requests)
                 if len(batch) != len(requests):
                     raise ValueError("batch model returned the wrong number of actions")
                 results.extend(_numpy(action)[:, policy_to_native] for action in batch)
@@ -126,6 +148,7 @@ def build_policy(cfg, torch_dtype=None):
             stats_fn = getattr(self.model, "inference_velocity_graph_stats", None)
             row = {"method": "action", "batch": len(output), "inference_batch_size": batch_size, "seconds": time.monotonic() - start,
                    "actions": action_fingerprints(actions), "action_batch_sha256": batch_fingerprint(actions),
+                   "autocast_cache_by_microbatch": cache_by_microbatch,
                    "graph_stats": stats_fn() if callable(stats_fn) else None}
             path = Path(os.environ["MOCK_OUTPUT"]) / f"sft-policy-{os.getpid()}.jsonl"
             with path.open("a") as stream:

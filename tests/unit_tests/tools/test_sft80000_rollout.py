@@ -1,5 +1,6 @@
 """CPU checks of the SFT policy boundary and no-PPO rollout settings."""
 import hashlib
+import json
 from pathlib import Path
 import sys
 from types import SimpleNamespace, ModuleType
@@ -34,7 +35,8 @@ def test_native_contract_and_validation():
         convert_observation(obs)
 
 
-def test_real_policy_boundary_preserves_actions_and_graph_setting(monkeypatch, tmp_path):
+@pytest.mark.parametrize("setting,prior", [(None, False), ("0", True), ("1", False)])
+def test_real_policy_boundary_preserves_actions_and_graph_setting(monkeypatch, tmp_path, setting, prior):
     import sft80000_ext
     monkeypatch.setattr(sft80000_ext, "_source", lambda: tmp_path)
     monkeypatch.setenv("SFT80000_MODEL_SHA", "fixed")
@@ -42,9 +44,19 @@ def test_real_policy_boundary_preserves_actions_and_graph_setting(monkeypatch, t
     monkeypatch.setenv("SFT80000_BATCH_SIZE", "2")
     monkeypatch.setenv("SFT80000_POLICY_SEED", "1000")
     monkeypatch.setenv("RANK", "3")
+    if setting is None:
+        monkeypatch.delenv("SFT80000_AUTOCAST_CACHE", raising=False)
+    else:
+        monkeypatch.setenv("SFT80000_AUTOCAST_CACHE", setting)
+    effective = prior if setting is None else setting == "1"
+    fail_forward = False
     batch_calls = []
     batch_module = ModuleType("dexbotic.exp.dm05_qwen35_batch")
     def predict_batch(engine, requests):
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            assert torch.is_autocast_cache_enabled() is effective
+            if fail_forward:
+                raise RuntimeError("forward failed")
         batch_calls.append(len(requests))
         return [np.broadcast_to(request["state"], (50, 14)).copy() for request in requests]
     batch_module.predict_batch = predict_batch
@@ -57,7 +69,13 @@ def test_real_policy_boundary_preserves_actions_and_graph_setting(monkeypatch, t
     monkeypatch.setenv("SFT80000_WRAPPER", str(wrapper))
     monkeypatch.setenv("SFT80000_WRAPPER_SHA256", hashlib.sha256(wrapper.read_bytes()).hexdigest())
     policy = build_policy(SimpleNamespace(model_path=str(tmp_path)))
-    actions, metadata = policy.predict_action_batch(observation())
+    with torch.autocast("cpu", enabled=False, cache_enabled=prior):
+        actions, metadata = policy.predict_action_batch(observation())
+        assert torch.is_autocast_cache_enabled() is prior
+        fail_forward = True
+        with pytest.raises(RuntimeError, match="forward failed"):
+            policy.predict_action_batch(observation())
+        assert torch.is_autocast_cache_enabled() is prior
     np.testing.assert_array_equal(actions[:, 0, :].numpy(), observation()["states"].numpy())
     assert torch.equal(metadata["forward_inputs"]["action"], actions)
     assert "prev_values" not in metadata and "prev_logprobs" not in metadata
@@ -66,7 +84,15 @@ def test_real_policy_boundary_preserves_actions_and_graph_setting(monkeypatch, t
     expected = torch.rand(4, generator=torch.Generator().manual_seed(1003))
     assert torch.equal(torch.rand(4), expected)
     assert batch_calls == [2]
-    assert len(list(tmp_path.glob("sft-policy-*.jsonl"))) == 1
+    ledger, = tmp_path.glob("sft-policy-*.jsonl")
+    assert json.loads(ledger.read_text())["autocast_cache_by_microbatch"] == [effective]
+    assert policy.model_metadata["autocast_cache_override"] is (None if setting is None else effective)
+
+
+def test_invalid_cache_option_fails_before_model_load(monkeypatch):
+    monkeypatch.setenv("SFT80000_AUTOCAST_CACHE", "false")
+    with pytest.raises(ValueError, match="SFT80000_AUTOCAST_CACHE"):
+        build_policy(SimpleNamespace())
 
 
 def test_config_uses_native_and_does_not_collect_ppo_data(tmp_path):
@@ -181,7 +207,7 @@ def test_general_pickup_native_horizon_must_be_reported():
         validate_native_worlds(topology)
 
 
-def test_general_pickup_short_terminal_prefix_preserves_episode_and_seed(monkeypatch):
+def test_general_pickup_short_terminal_prefix_preserves_episode_and_seed():
     """Exercise actual RLinf chunk/reset bookkeeping with a 142-step success."""
     from types import MethodType
     import rlinf.envs.sim.robodojo.robodojo_env as mod
@@ -201,8 +227,7 @@ def test_general_pickup_short_terminal_prefix_preserves_episode_and_seed(monkeyp
     def step(actions):
         submitted.append(actions.copy()); n=next(prefix); done=n==42
         return raw,[float(done)],[done],[False],[{"success":done,"executed_steps":n,"layout_id":5,"sim_seed":123}]
-    env._process=SimpleNamespace(step=SimpleNamespace(remote=step))
-    monkeypatch.setattr(mod.ray,"get",lambda x:x)
+    env.venv = SimpleNamespace(step=step)
     reset_calls=[]
     def reset(self,env_idx=None,env_seeds=None):
         reset_calls.append(list(env_idx)); self._reset_metrics(env_idx)
